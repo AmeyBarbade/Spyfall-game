@@ -1,65 +1,54 @@
-import { v4 as uuidv4 } from 'uuid'
-import { GameStateMachine } from './stateMachine.js'
+import crypto from 'crypto'
+import { GameStateMachine, mediaFor } from './stateMachine.js'
 import { sanitizeStateForPlayer } from './sanitizer.js'
 import { createParticipantToken, deleteLiveKitRoom } from './livekitService.js'
+import { sanitizeMafiaSettings, MAFIA_DEFAULT_SETTINGS } from './settings.js'
+import { ROOM_CODE_ALPHABET } from '../util/validate.js'
 
-function generateRoomCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+export const RECONNECT_GRACE_MS = 45_000
+const EMPTY_ROOM_TTL_MS = 3 * 60 * 1000
+const MAX_ROOM_AGE_MS = 12 * 60 * 60 * 1000
+
+export function generateRoomCode(length = 4) {
   let code = ''
-  for (let i = 0; i < 4; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length))
-  }
+  for (let i = 0; i < length; i++) code += ROOM_CODE_ALPHABET[crypto.randomInt(ROOM_CODE_ALPHABET.length)]
   return code
 }
 
 export class Room {
-  constructor(code, hostPlayerName, io, initialSettings = {}) {
+  constructor({ code, nsp, settings, passExpiresAt = null, logger }) {
     this.code = code
-    this.io = io
+    this.nsp = nsp
+    this.logger = logger
     this.hostId = null
     this.createdAt = Date.now()
     this.lastActivityAt = Date.now()
+    this.emptySince = null
+    this.passExpiresAt = passExpiresAt
 
     this.phase = 'LOBBY'
     this.phaseId = 1
-    this.roundNumber = 1
+    this.phaseStartedAt = Date.now()
     this.phaseEndsAt = null
+    this.roundNumber = 1
+    this.settings = sanitizeMafiaSettings(settings, MAFIA_DEFAULT_SETTINGS)
 
-    // Default configurable settings
-    this.settings = {
-      discussionTimer: 120, // 60, 90, 120, 180
-      nightTimer: 25, // 25, 30, 40
-      doctorSelfSaveRule: 'once', // 'once', 'never', 'unlimited'
-      doctorConsecutiveSave: false, // false = disallowed, true = allowed
-      cameraRequired: false,
-      allowDevMode: false, // allows 3 players for local testing
-      mafiaCount: 'auto', // 'auto', 1, 2, 3
-      doctorCount: 'auto', // 'auto', 0, 1, 2
-      ...initialSettings,
-    }
+    this.players = new Map() // playerId → player
+    this.sessions = new Map() // sessionToken → playerId
+    this.playerSockets = new Map() // playerId → socketId
+    this.disconnectTimers = new Map() // playerId → timeout
 
-    // Players: Map<playerId, PlayerObject>
-    this.players = new Map()
-    // Session token to player ID lookup: Map<sessionToken, playerId>
-    this.sessions = new Map()
-    // Sockets: Map<playerId, socketId>
-    this.playerSockets = new Map()
-    // Disconnect timers: Map<playerId, timeoutId>
-    this.disconnectTimers = new Map()
+    this.resetGameState()
+    this.fsm = new GameStateMachine(this)
+  }
 
-    // State initialization
+  resetGameState() {
     this.readyToVote = new Set()
     this.votes = new Map()
-    this.nightActions = {
-      mafiaTargets: new Map(),
-      mafiaConsensusTarget: null,
-      doctorTarget: null,
-      villagerNotes: new Map(),
-    }
-    this.doctorState = {
-      lastSavedId: null,
-      selfSaveUsed: false,
-    }
+    this.nightActions = { mafiaTargets: new Map(), mafiaConsensusTarget: null, doctorTargets: new Map(), villagerNotes: new Map() }
+    this.doctorStates = new Map()
+    this.nightWarning = false
+    this.nightWarningAt = null
     this.lastNightResult = null
     this.lastExecutionTally = null
     this.lastExecutedId = null
@@ -68,19 +57,22 @@ export class Room {
     this.winner = null
     this.winReason = null
     this.timeline = []
-    this.gameLog = []
-
-    this.fsm = new GameStateMachine(this, io)
   }
 
-  addPlayer(name, isHost = false) {
-    const id = uuidv4()
-    const sessionToken = uuidv4()
+  get activePlayers() {
+    return Array.from(this.players.values()).filter((p) => !p.left)
+  }
 
+  nameTaken(name) {
+    const lower = name.toLowerCase()
+    return this.activePlayers.some((p) => p.name.toLowerCase() === lower)
+  }
+
+  addPlayer(name) {
     const player = {
-      id,
+      id: crypto.randomUUID(),
       name,
-      sessionToken,
+      sessionToken: crypto.randomBytes(24).toString('base64url'),
       isReady: false,
       isAlive: true,
       role: null,
@@ -88,142 +80,186 @@ export class Room {
       isAway: false,
       isDisconnected: false,
       disconnectExpiresAt: null,
+      left: false,
       joinedAt: Date.now(),
     }
-
-    this.players.set(id, player)
-    this.sessions.set(sessionToken, id)
-
-    if (isHost || !this.hostId) {
-      this.hostId = id
-    }
-
-    this.lastActivityAt = Date.now()
+    this.players.set(player.id, player)
+    this.sessions.set(player.sessionToken, player.id)
+    if (!this.hostId) this.hostId = player.id
+    this.touch()
     return player
+  }
+
+  removePlayer(playerId, { silent = false } = {}) {
+    const player = this.players.get(playerId)
+    if (!player) return
+    clearTimeout(this.disconnectTimers.get(playerId))
+    this.disconnectTimers.delete(playerId)
+    this.sessions.delete(player.sessionToken)
+    this.playerSockets.delete(playerId)
+    this.players.delete(playerId)
+    this.fsm?.forgetMedia(playerId)
+    if (this.hostId === playerId) this.promoteHost()
+    if (!silent) this.touch()
   }
 
   getPlayerBySession(sessionToken) {
     const playerId = this.sessions.get(sessionToken)
-    return playerId ? this.players.get(playerId) : null
+    const player = playerId ? this.players.get(playerId) : null
+    return player && !player.left ? player : null
   }
 
+  /** Binds a socket to a player. Returns the socket id it replaced, if any (e.g. the same player in another tab). */
   bindSocket(playerId, socketId) {
+    const previous = this.playerSockets.get(playerId)
     this.playerSockets.set(playerId, socketId)
-    this.lastActivityAt = Date.now()
-
-    // Clear any disconnect timer if reconnecting
-    if (this.disconnectTimers.has(playerId)) {
-      clearTimeout(this.disconnectTimers.get(playerId))
-      this.disconnectTimers.delete(playerId)
-    }
-
+    clearTimeout(this.disconnectTimers.get(playerId))
+    this.disconnectTimers.delete(playerId)
     const player = this.players.get(playerId)
     if (player) {
       player.isDisconnected = false
       player.disconnectExpiresAt = null
     }
+    this.emptySince = null
+    this.touch()
+    return previous && previous !== socketId ? previous : null
   }
 
-  handleSocketDisconnect(playerId) {
+  unbindSocket(playerId, socketId) {
+    if (this.playerSockets.get(playerId) === socketId) this.playerSockets.delete(playerId)
+  }
+
+  /** Starts the reconnect grace period, unless this socket was already replaced by a newer one. */
+  handleSocketDisconnect(playerId, socketId) {
+    if (this.playerSockets.get(playerId) !== socketId) return
     const player = this.players.get(playerId)
-    if (!player) return
-
+    if (!player || player.left) return
+    this.playerSockets.delete(playerId)
     player.isDisconnected = true
-    player.disconnectExpiresAt = Date.now() + 45000 // 45-second grace window
+    player.disconnectExpiresAt = Date.now() + RECONNECT_GRACE_MS
+    if (!this.activePlayers.some((p) => !p.isDisconnected)) this.emptySince = Date.now()
+    this.logger?.debug(`[Mafia ${this.code}] ${player.name} disconnected; ${RECONNECT_GRACE_MS / 1000}s to return`)
 
-    console.log(`[Room ${this.code}] Player ${player.name} disconnected. Starting 45s grace timer.`)
+    clearTimeout(this.disconnectTimers.get(playerId))
+    this.disconnectTimers.set(
+      playerId,
+      setTimeout(() => {
+        this.disconnectTimers.delete(playerId)
+        if (player.isDisconnected) this.fsm.handlePlayerLeft(playerId, 'DISCONNECTED')
+      }, RECONNECT_GRACE_MS)
+    )
+    if (this.phase === 'DAY_VOTING') this.fsm.checkAllVoted()
     this.broadcastSanitizedState()
-
-    const timer = setTimeout(() => {
-      this.disconnectTimers.delete(playerId)
-      this.fsm.handlePlayerPermanentDisconnect(playerId)
-    }, 45000)
-
-    this.disconnectTimers.set(playerId, timer)
   }
 
-  autoPromoteHost() {
-    const connectedPlayers = Array.from(this.players.values())
-      .filter((p) => !p.isDisconnected)
-      .sort((a, b) => a.joinedAt - b.joinedAt)
+  /** Host goes to the longest-standing connected player (falling back to anyone still in the room). */
+  promoteHost() {
+    const candidates = this.activePlayers.sort((a, b) => a.joinedAt - b.joinedAt)
+    const next = candidates.find((p) => !p.isDisconnected) || candidates[0]
+    this.hostId = next ? next.id : null
+    if (next) this.logger?.debug(`[Mafia ${this.code}] Host is now ${next.name}`)
+  }
 
-    if (connectedPlayers.length > 0) {
-      this.hostId = connectedPlayers[0].id
-      console.log(`[Room ${this.code}] Host migrated to ${connectedPlayers[0].name}`)
-      this.broadcastSanitizedState()
+  touch() {
+    this.lastActivityAt = Date.now()
+  }
+
+  hasValidPass(now = Date.now()) {
+    return this.passExpiresAt === null || this.passExpiresAt > now
+  }
+
+  sendStateTo(playerIds) {
+    for (const playerId of playerIds) {
+      const socketId = this.playerSockets.get(playerId)
+      if (socketId) this.nsp.to(socketId).emit('state:sync', sanitizeStateForPlayer(this, playerId))
     }
   }
 
   broadcastSanitizedState() {
-    this.lastActivityAt = Date.now()
-    for (const [playerId, socketId] of this.playerSockets.entries()) {
-      const sanitized = sanitizeStateForPlayer(this, playerId)
-      if (sanitized && socketId) {
-        this.io.to(socketId).emit('state:sync', sanitized)
-      }
-    }
+    this.touch()
+    this.sendStateTo([...this.playerSockets.keys()])
   }
 
   async getLiveKitTokenForPlayer(playerId) {
     const player = this.players.get(playerId)
     if (!player) return null
-
-    const canPublish = this.phase === 'LOBBY' || this.phase === 'GAME_OVER' ? true : player.isAlive
-    return await createParticipantToken({
+    return createParticipantToken({
       roomName: this.code,
       identity: player.id,
       name: player.name,
-      canPublish,
-      canSubscribe: true,
+      media: mediaFor(this.phase, player),
     })
+  }
+
+  destroy(reason = 'closed') {
+    this.fsm.destroy()
+    for (const timer of this.disconnectTimers.values()) clearTimeout(timer)
+    this.disconnectTimers.clear()
+    for (const socketId of this.playerSockets.values()) {
+      this.nsp.to(socketId).emit('room:closed', { reason })
+      this.nsp.in(socketId).socketsLeave(this.code)
+    }
+    deleteLiveKitRoom(this.code)
   }
 }
 
 export class RoomManager {
-  constructor(io) {
-    this.io = io
+  constructor({ nsp, logger, maxRooms = 2000 }) {
+    this.nsp = nsp
+    this.logger = logger
+    this.maxRooms = maxRooms
     this.rooms = new Map()
-
-    // Automatic idle GC every 60 seconds
-    setInterval(() => this.cleanupIdleRooms(), 60000)
+    this.gcTimer = setInterval(() => this.cleanup(), 30_000)
+    this.gcTimer.unref?.()
   }
 
-  createRoom(hostPlayerName, initialSettings = {}) {
-    let code = generateRoomCode()
-    let attempts = 0
-    while (this.rooms.has(code) && attempts < 10) {
-      code = generateRoomCode()
-      attempts++
+  createRoom({ hostName, settings, passExpiresAt }) {
+    if (this.rooms.size >= this.maxRooms) {
+      const err = new Error('The server is full right now. Please try again in a few minutes.')
+      err.code = 'SERVER_FULL'
+      throw err
     }
-
-    const room = new Room(code, hostPlayerName, this.io, initialSettings)
-    const hostPlayer = room.addPlayer(hostPlayerName, true)
+    let code
+    for (let attempt = 0; attempt < 50; attempt++) {
+      code = generateRoomCode(attempt < 40 ? 4 : 5)
+      if (!this.rooms.has(code)) break
+    }
+    const room = new Room({ code, nsp: this.nsp, settings, passExpiresAt, logger: this.logger })
+    const hostPlayer = room.addPlayer(hostName)
     this.rooms.set(code, room)
-
-    console.log(`[RoomManager] Room created: ${code} by ${hostPlayerName} (${hostPlayer.id})`)
+    this.logger?.info(`[Mafia] Room ${code} created (${this.rooms.size} open)`)
     return { room, hostPlayer }
   }
 
   getRoom(code) {
-    if (!code) return null
-    return this.rooms.get(code.toUpperCase()) || null
+    return code ? this.rooms.get(code) || null : null
   }
 
-  cleanupIdleRooms() {
-    const now = Date.now()
-    for (const [code, room] of this.rooms.entries()) {
-      const allDisconnected = Array.from(room.players.values()).every((p) => p.isDisconnected)
-      const isExpired = now - room.lastActivityAt > 15 * 60 * 1000 // 15 mins inactive
-      const isEmpty = room.players.size === 0
+  deleteRoom(code, reason) {
+    const room = this.rooms.get(code)
+    if (!room) return
+    room.destroy(reason)
+    this.rooms.delete(code)
+    this.logger?.info(`[Mafia] Room ${code} closed (${reason})`)
+  }
 
-      if (isEmpty || (allDisconnected && isExpired)) {
-        console.log(`[RoomManager] Cleaning up idle room: ${code}`)
-        deleteLiveKitRoom(code)
-        // Clear all timers
-        if (room.fsm && room.fsm.timer) clearTimeout(room.fsm.timer)
-        for (const timer of room.disconnectTimers.values()) clearTimeout(timer)
-        this.rooms.delete(code)
-      }
+  cleanup(now = Date.now()) {
+    for (const [code, room] of this.rooms) {
+      const anyoneHere = room.activePlayers.some((p) => !p.isDisconnected)
+      if (room.players.size === 0) this.deleteRoom(code, 'empty')
+      else if (!anyoneHere && room.emptySince && now - room.emptySince > EMPTY_ROOM_TTL_MS) this.deleteRoom(code, 'abandoned')
+      else if (now - room.createdAt > MAX_ROOM_AGE_MS) this.deleteRoom(code, 'expired')
     }
+  }
+
+  stats() {
+    let players = 0
+    for (const room of this.rooms.values()) players += room.activePlayers.length
+    return { rooms: this.rooms.size, players }
+  }
+
+  stop() {
+    clearInterval(this.gcTimer)
+    for (const code of [...this.rooms.keys()]) this.deleteRoom(code, 'server_shutdown')
   }
 }

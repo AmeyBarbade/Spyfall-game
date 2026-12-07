@@ -315,14 +315,13 @@ export class GameStateMachine {
       const target = room.players.get(targetId)
       if (target && target.isAlive) suspicion.set(targetId, (suspicion.get(targetId) || 0) + 1)
     }
+    // Same rule as before: the first player to reach the highest count gets the tag.
     room.mostSuspectedPlayerId = null
     room.mostSuspectedCount = 0
-    if (suspicion.size) {
-      const top = Math.max(...suspicion.values())
-      const leaders = [...suspicion].filter(([, c]) => c === top)
-      if (leaders.length === 1) {
-        room.mostSuspectedPlayerId = leaders[0][0]
-        room.mostSuspectedCount = top
+    for (const [targetId, count] of suspicion) {
+      if (count > room.mostSuspectedCount) {
+        room.mostSuspectedPlayerId = targetId
+        room.mostSuspectedCount = count
       }
     }
 
@@ -503,7 +502,7 @@ export class GameStateMachine {
     if (!voter || !voter.isAlive) return false
     if (targetId !== 'SKIP') {
       const target = room.players.get(targetId)
-      if (!target || !target.isAlive || target.id === playerId) return false
+      if (!target || !target.isAlive) return false
     }
     room.votes.set(playerId, targetId)
     room.broadcastSanitizedState()

@@ -1,95 +1,83 @@
 /**
- * Anti-Cheat State Sanitizer
- * Strips sensitive hidden roles and actions before sending room state to a specific player
+ * Anti-cheat state filter: builds the view of a Mafia room that one specific player is allowed to see.
+ * Roles stay hidden until GAME_OVER (even from eliminated players), except that Mafia see each other.
  */
-export function sanitizeStateForPlayer(room, recipientPlayerId) {
+export function sanitizeStateForPlayer(room, recipientId) {
   if (!room) return null
-
   const isGameOver = room.phase === 'GAME_OVER'
-  const recipient = room.players.get(recipientPlayerId)
-  const isRecipientMafia = recipient && recipient.role === 'MAFIA'
+  const recipient = room.players.get(recipientId)
+  const recipientRole = room.phase === 'LOBBY' ? null : recipient?.role
+  const isMafia = recipientRole === 'MAFIA'
 
-  // Map players with anti-cheat role isolation
-  const sanitizedPlayers = Array.from(room.players.values()).map((p) => {
-    let visibleRole = null
+  const players = Array.from(room.players.values())
+    .filter((p) => !p.left || room.phase !== 'LOBBY')
+    .map((p) => {
+      let role = null
+      if (isGameOver) role = p.role
+      else if (p.id === recipientId) role = recipientRole
+      else if (isMafia && p.role === 'MAFIA') role = 'MAFIA'
+      return {
+        id: p.id,
+        name: p.name,
+        isHost: p.id === room.hostId,
+        isReady: p.isReady,
+        isAlive: p.isAlive,
+        eliminatedReason: p.eliminatedReason || null,
+        isAway: !!p.isAway,
+        isDisconnected: !!p.isDisconnected,
+        hasLeft: !!p.left,
+        disconnectExpiresAt: p.disconnectExpiresAt || null,
+        role,
+        hasVoted: room.phase === 'DAY_VOTING' ? room.votes.has(p.id) : false,
+      }
+    })
 
-    if (isGameOver) {
-      // In GAME_OVER, all roles are revealed to everyone
-      visibleRole = p.role
-    } else if (p.id === recipientPlayerId) {
-      // Player always knows their own assigned role (once past LOBBY)
-      visibleRole = room.phase === 'LOBBY' ? null : p.role
-    } else if (isRecipientMafia && p.role === 'MAFIA') {
-      // Mafias know their fellow Mafia partner
-      visibleRole = 'MAFIA'
-    } else {
-      // Stripped for all others (even dead players do not see Mafias until GAME_OVER)
-      visibleRole = null
-    }
+  const nightOrDawn = room.phase === 'NIGHT' || room.phase === 'DAWN_COOLDOWN'
 
-    return {
-      id: p.id,
-      name: p.name,
-      isHost: p.id === room.hostId,
-      isReady: p.isReady,
-      isAlive: p.isAlive,
-      eliminatedReason: p.eliminatedReason || null,
-      isAway: !!p.isAway,
-      isDisconnected: !!p.isDisconnected,
-      disconnectExpiresAt: p.disconnectExpiresAt || null,
-      role: visibleRole,
-      hasVoted: room.phase === 'DAY_VOTING' ? (room.votes ? room.votes.has(p.id) : false) : false,
-    }
-  })
-
-  // Mafia live target sync: visible ONLY to Mafia members during NIGHT
   let mafiaTargetSync = null
-  if (isRecipientMafia && (room.phase === 'NIGHT' || room.phase === 'DAWN_COOLDOWN')) {
+  if (isMafia && nightOrDawn) {
     mafiaTargetSync = {
-      targets: Object.fromEntries(room.nightActions.mafiaTargets || new Map()),
+      targets: Object.fromEntries(room.nightActions.mafiaTargets),
       lockedTarget: room.nightActions.mafiaConsensusTarget || null,
     }
   }
 
-  // Doctor self-save status: visible ONLY to Doctor
+  let myNightAction = null
+  if (nightOrDawn && recipient) {
+    if (recipientRole === 'MAFIA') myNightAction = room.nightActions.mafiaTargets.get(recipientId) || null
+    else if (recipientRole === 'DOCTOR') myNightAction = room.nightActions.doctorTargets.get(recipientId) || null
+    else if (recipientRole === 'VILLAGER') myNightAction = room.nightActions.villagerNotes.get(recipientId) || null
+  }
+
   let doctorStatus = null
-  if (recipient && recipient.role === 'DOCTOR') {
+  if (recipientRole === 'DOCTOR') {
+    const state = room.doctorStates.get(recipientId) || { lastSavedId: null, selfSaveUsed: false }
+    const rule = room.settings.doctorSelfSaveRule
     doctorStatus = {
-      lastSavedId: room.doctorState?.lastSavedId || null,
-      selfSaveUsed: !!room.doctorState?.selfSaveUsed,
-      canSelfSave: room.settings?.doctorSelfSaveRule === 'unlimited' || 
-        (room.settings?.doctorSelfSaveRule === 'once' && !room.doctorState?.selfSaveUsed),
+      lastSavedId: state.lastSavedId,
+      selfSaveUsed: state.selfSaveUsed,
+      selfSaveRule: rule,
+      canSelfSave: rule === 'unlimited' || (rule === 'once' && !state.selfSaveUsed),
+      consecutiveAllowed: !!room.settings.doctorConsecutiveSave,
     }
   }
 
-  // Day voting tallies: in DAY_VOTING, reveal count of votes or live badges; in EXECUTION_REVEAL, reveal full who-voted-for-whom
   let voteState = null
   if (room.phase === 'DAY_VOTING') {
     const counts = {}
-    if (room.votes) {
-      for (const [voterId, targetId] of room.votes.entries()) {
-        counts[targetId] = (counts[targetId] || 0) + 1
-      }
-    }
-    voteState = {
-      counts,
-      myVote: room.votes ? room.votes.get(recipientPlayerId) || null : null,
-      readyToVoteCount: room.readyToVote ? room.readyToVote.size : 0,
-    }
+    for (const targetId of room.votes.values()) counts[targetId] = (counts[targetId] || 0) + 1
+    voteState = { counts, myVote: room.votes.get(recipientId) || null }
   } else if (room.phase === 'EXECUTION_REVEAL' || isGameOver) {
-    voteState = {
-      tally: room.lastExecutionTally || null,
-      executedId: room.lastExecutedId || null,
-    }
+    voteState = { tally: room.lastExecutionTally, executedId: room.lastExecutedId }
   }
 
-  // Day discussion: ready to vote count
   let discussionState = null
   if (room.phase === 'DAY_DISCUSSION') {
+    const living = players.filter((p) => p.isAlive)
     discussionState = {
-      readyToVoteCount: room.readyToVote ? room.readyToVote.size : 0,
-      myReadyToVote: room.readyToVote ? room.readyToVote.has(recipientPlayerId) : false,
-      livingCount: sanitizedPlayers.filter((p) => p.isAlive).length,
+      readyToVoteCount: living.filter((p) => room.readyToVote.has(p.id)).length,
+      myReadyToVote: room.readyToVote.has(recipientId),
+      livingCount: living.length,
     }
   }
 
@@ -99,19 +87,22 @@ export function sanitizeStateForPlayer(room, recipientPlayerId) {
     phase: room.phase,
     phaseId: room.phaseId,
     roundNumber: room.roundNumber,
+    serverNow: Date.now(),
     phaseEndsAt: room.phaseEndsAt,
     nightWarning: !!room.nightWarning,
-    nightWarningEndsAt: room.nightWarningEndsAt || null,
+    nightWarningAt: room.nightWarningAt || null,
     settings: room.settings,
-    players: sanitizedPlayers,
-    winner: room.winner || null,
-    winReason: room.winReason || null,
-    lastNightResult: room.lastNightResult || null,
-    mostSuspectedPlayerId: room.mostSuspectedPlayerId || null,
-    mostSuspectedCount: room.mostSuspectedCount || 0,
-    gameLog: isGameOver ? room.gameLog : undefined,
+    pass: recipientId === room.hostId ? { expiresAt: room.passExpiresAt } : null,
+    players,
+    winner: room.winner,
+    winReason: room.winReason,
+    lastNightResult: room.lastNightResult,
+    lastExecutedId: room.phase === 'EXECUTION_REVEAL' || isGameOver ? room.lastExecutedId : null,
+    mostSuspectedPlayerId: room.mostSuspectedPlayerId,
+    mostSuspectedCount: room.mostSuspectedCount,
     timeline: isGameOver ? room.timeline : undefined,
     mafiaTargetSync,
+    myNightAction,
     doctorStatus,
     voteState,
     discussionState,
