@@ -1,755 +1,564 @@
-import { allocateRoles } from './roleAllocator.js'
-import {
-  updateParticipantPermissions,
-  muteParticipantAudio,
-} from './livekitService.js'
+import { allocateRoles, randomItem } from './roleAllocator.js'
+import { setParticipantMedia, removeParticipant } from './livekitService.js'
+
+/** Fixed phase lengths in seconds. NIGHT and DAY_DISCUSSION come from the host's settings. */
+export const PHASE_SECONDS = Object.freeze({
+  ROLE_REVEAL: 6,
+  DAWN_COOLDOWN: 3,
+  MORNING_REVEAL: 5,
+  DAY_VOTING: 25,
+  EXECUTION_REVEAL: 5,
+})
+export const NIGHT_WARNING_SECONDS = 10
+const VOTE_FAST_FORWARD_MS = 2500
+
+const MIC_BLOCKED_PHASES = new Set(['ROLE_REVEAL', 'NIGHT', 'DAWN_COOLDOWN', 'MORNING_REVEAL'])
+
+/** What a player may publish to LiveKit in a given phase. */
+export function mediaFor(phase, player) {
+  if (phase === 'LOBBY' || phase === 'GAME_OVER') return { canPublish: true, mic: true }
+  if (!player.isAlive) return { canPublish: false, mic: false }
+  return { canPublish: true, mic: !MIC_BLOCKED_PHASES.has(phase) }
+}
 
 /**
- * 9-Phase Finite State Machine for Mafia Game
+ * Authoritative 9-phase state machine for one Mafia room:
+ * LOBBY → ROLE_REVEAL → NIGHT → DAWN_COOLDOWN → MORNING_REVEAL → DAY_DISCUSSION → DAY_VOTING → EXECUTION_REVEAL → (NIGHT | GAME_OVER)
  */
 export class GameStateMachine {
-  constructor(room, io) {
+  constructor(room) {
     this.room = room
-    this.io = io
     this.timer = null
+    this.warningTimer = null
+    this.fastForwardTimer = null
+    this.destroyed = false
+    this.appliedMedia = new Map()
   }
 
-  /**
-   * Transition to a new phase
-   */
-  transitionTo(nextPhase, durationSeconds = null) {
-    // Clear any existing active phase timer
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    if (this.warningTimer) {
-      clearTimeout(this.warningTimer)
-      this.warningTimer = null
-    }
+  // ─── Timers ────────────────────────────────────────────────────────
 
-    this.room.phase = nextPhase
-    this.room.phaseId = (this.room.phaseId || 0) + 1
-    const phaseEndsAt = durationSeconds ? Date.now() + durationSeconds * 1000 : null
-    this.room.phaseEndsAt = phaseEndsAt
+  clearTimers() {
+    for (const key of ['timer', 'warningTimer', 'fastForwardTimer']) {
+      if (this[key]) clearTimeout(this[key])
+      this[key] = null
+    }
+  }
 
-    console.log(`[Room ${this.room.code}] Phase -> ${nextPhase} (phaseId: ${this.room.phaseId}, duration: ${durationSeconds || 'none'})`)
+  /** Runs fn after ms, but only if we are still in the same phase (stale timers are harmless). */
+  after(ms, fn, slot = 'timer') {
+    const phaseId = this.room.phaseId
+    if (this[slot]) clearTimeout(this[slot])
+    this[slot] = setTimeout(() => {
+      this[slot] = null
+      if (!this.destroyed && this.room.phaseId === phaseId) fn()
+    }, ms)
+  }
+
+  destroy() {
+    this.destroyed = true
+    this.clearTimers()
+  }
+
+  phaseSeconds(phase) {
+    if (phase === 'NIGHT') return this.room.settings.nightTimer
+    if (phase === 'DAY_DISCUSSION') return this.room.settings.discussionTimer
+    return PHASE_SECONDS[phase] ?? null
+  }
+
+  // ─── Helpers ───────────────────────────────────────────────────────
+
+  get players() {
+    return Array.from(this.room.players.values())
+  }
+
+  living(role) {
+    return this.players.filter((p) => p.isAlive && (!role || p.role === role))
+  }
+
+  timeline(entry) {
+    this.room.timeline.push({ round: this.room.roundNumber, ...entry })
+  }
+
+  /** Pushes LiveKit publish permissions for the current phase; only changed ones are sent. */
+  syncMedia() {
+    for (const player of this.players) {
+      if (player.left) continue
+      const media = mediaFor(this.room.phase, player)
+      const key = `${media.canPublish}:${media.mic}`
+      if (this.appliedMedia.get(player.id) === key) continue
+      this.appliedMedia.set(player.id, key)
+      Promise.resolve(setParticipantMedia(this.room.code, player.id, media)).catch(() => this.appliedMedia.delete(player.id))
+    }
+  }
+
+  forgetMedia(playerId) {
+    this.appliedMedia.delete(playerId)
+  }
+
+  // ─── Transitions ───────────────────────────────────────────────────
+
+  transitionTo(nextPhase, overrideSeconds = null) {
+    if (this.destroyed) return
+    this.clearTimers()
+    const room = this.room
+    room.phase = nextPhase
+    room.phaseId = (room.phaseId || 0) + 1
+    const seconds = overrideSeconds ?? this.phaseSeconds(nextPhase)
+    room.phaseStartedAt = Date.now()
+    room.phaseEndsAt = seconds ? room.phaseStartedAt + seconds * 1000 : null
+    room.nightWarning = false
+    room.nightWarningAt = null
+
+    room.logger?.debug(`[Mafia ${room.code}] → ${nextPhase} (phase ${room.phaseId}, ${seconds ?? '∞'}s)`)
 
     switch (nextPhase) {
       case 'LOBBY':
-        this.handleLobbyPhase()
+        this.enterLobby()
         break
       case 'ROLE_REVEAL':
-        this.handleRoleRevealPhase(durationSeconds || 6)
+        this.enterRoleReveal(seconds)
         break
       case 'NIGHT':
-        this.handleNightPhase(durationSeconds || this.room.settings.nightTimer)
+        this.enterNight(seconds)
         break
       case 'DAWN_COOLDOWN':
-        this.handleDawnCooldownPhase(durationSeconds || 3)
+        this.enterDawnCooldown(seconds)
         break
       case 'MORNING_REVEAL':
-        this.handleMorningRevealPhase(durationSeconds || 5)
+        this.enterMorningReveal(seconds)
         break
       case 'DAY_DISCUSSION':
-        this.handleDayDiscussionPhase(durationSeconds || this.room.settings.discussionTimer)
+        this.enterDayDiscussion(seconds)
         break
       case 'DAY_VOTING':
-        this.handleDayVotingPhase(durationSeconds || 25)
+        this.enterDayVoting(seconds)
         break
       case 'EXECUTION_REVEAL':
-        this.handleExecutionRevealPhase(durationSeconds || 5)
+        this.enterExecutionReveal(seconds)
         break
       case 'GAME_OVER':
-        this.handleGameOverPhase()
+        room.logger?.info(`[Mafia ${room.code}] Game over: ${room.winner}`)
         break
     }
 
-    this.broadcastState()
+    if (this.destroyed) return
+    this.syncMedia()
+    room.broadcastSanitizedState()
   }
 
-  /**
-   * Broadcast state to all connected players (each sanitized individually)
-   */
-  broadcastState() {
-    this.room.broadcastSanitizedState()
-  }
-
-  /**
-   * Phase 1: LOBBY
-   */
-  handleLobbyPhase() {
-    this.room.readyToVote = new Set()
-    this.room.votes = new Map()
-    this.room.nightActions = {
-      mafiaTargets: new Map(),
-      mafiaConsensusTarget: null,
-      doctorTarget: null,
-      villagerNotes: new Map(),
+  enterLobby() {
+    const room = this.room
+    // Players who left during the game are dropped now that it's over.
+    for (const player of this.players) {
+      if (player.left) room.removePlayer(player.id, { silent: true })
     }
-    this.room.doctorState = {
-      lastSavedId: null,
-      selfSaveUsed: false,
-    }
-    this.room.lastNightResult = null
-    this.room.lastExecutionTally = null
-    this.room.lastExecutedId = null
-    this.room.mostSuspectedPlayerId = null
-    this.room.mostSuspectedCount = 0
-    this.room.winner = null
-    this.room.winReason = null
-    this.room.timeline = []
-    this.room.gameLog = []
-
-    // Reset player statuses
-    for (const player of this.room.players.values()) {
+    room.resetGameState()
+    for (const player of this.players) {
       player.isReady = false
       player.isAlive = true
       player.role = null
       player.eliminatedReason = null
-      // Restore LiveKit publish permissions
-      updateParticipantPermissions(this.room.code, player.id, {
-        canPublish: true,
-        canSubscribe: true,
-        canPublishData: true,
-      })
     }
+    if (!room.players.has(room.hostId)) room.promoteHost()
   }
 
-  /**
-   * Phase 2: ROLE_REVEAL (6s)
-   */
-  handleRoleRevealPhase(duration) {
-    this.room.roundNumber = 1
-    this.room.timeline = []
-    this.room.gameLog = []
-
-    // 1. Allocate roles
-    const playerList = Array.from(this.room.players.values())
-    const roleMap = allocateRoles(playerList, this.room.settings)
-    for (const [playerId, role] of roleMap.entries()) {
-      const player = this.room.players.get(playerId)
-      if (player) {
-        player.role = role
-        player.isAlive = true
-      }
+  enterRoleReveal(seconds) {
+    const room = this.room
+    room.resetGameState()
+    room.roundNumber = 1
+    const roles = allocateRoles(this.players, room.settings)
+    for (const player of this.players) {
+      player.role = roles.get(player.id) || 'VILLAGER'
+      player.isAlive = true
+      player.eliminatedReason = null
+      if (player.role === 'DOCTOR') room.doctorStates.set(player.id, { lastSavedId: null, selfSaveUsed: false })
     }
-
-    // 2. Mute all mics for role reveal (Gasp Mute)
-    for (const player of this.room.players.values()) {
-      muteParticipantAudio(this.room.code, player.id, true)
-    }
-
-    this.room.gameLog.push({
-      round: 1,
-      phase: 'ROLE_REVEAL',
-      message: 'Game started. Roles assigned.',
-      timestamp: Date.now(),
-    })
-
-    const currentPhaseId = this.room.phaseId
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.transitionTo('NIGHT')
-      }
-    }, duration * 1000)
+    this.after(seconds * 1000, () => this.transitionTo('NIGHT'))
   }
 
-  /**
-   * Phase 3: NIGHT (10s initial action window + 10s final warning alarm)
-   */
-  handleNightPhase() {
-    this.room.nightActions = {
+  enterNight(seconds) {
+    const room = this.room
+    room.nightActions = {
       mafiaTargets: new Map(),
       mafiaConsensusTarget: null,
-      doctorTarget: null,
+      doctorTargets: new Map(),
       villagerNotes: new Map(),
     }
-    this.room.nightWarning = false
-    this.room.nightWarningEndsAt = Date.now() + 10000
-    this.room.phaseEndsAt = Date.now() + 20000
+    const warningAfter = Math.max(0, seconds - NIGHT_WARNING_SECONDS)
+    room.nightWarningAt = room.phaseStartedAt + warningAfter * 1000
 
-    // Keep mics muted during Night
-    for (const player of this.room.players.values()) {
-      muteParticipantAudio(this.room.code, player.id, true)
-    }
+    // The warning flips for everyone at the same moment; each client decides whether to show the alarm,
+    // so the timing of state updates never reveals who has a night role.
+    this.after(
+      warningAfter * 1000,
+      () => {
+        room.nightWarning = true
+        room.broadcastSanitizedState()
+      },
+      'warningTimer'
+    )
 
-    const currentPhaseId = this.room.phaseId
-
-    // 10s Timer: If Mafia or Doctor hasn't acted, trigger final 10s warning alarm
-    this.warningTimer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId && this.room.phase === 'NIGHT') {
-        const livingMafias = Array.from(this.room.players.values()).filter((p) => p.isAlive && p.role === 'MAFIA')
-        const mafiaPicks = livingMafias.map((m) => this.room.nightActions.mafiaTargets.get(m.id)).filter(Boolean)
-        const doctor = Array.from(this.room.players.values()).find((p) => p.isAlive && p.role === 'DOCTOR')
-        const doctorPick = doctor ? !!this.room.nightActions.doctorTarget : true
-
-        if (mafiaPicks.length < livingMafias.length || !doctorPick) {
-          console.log(`[Room ${this.room.code}] Night 10s Warning Alarm Triggered!`)
-          this.room.nightWarning = true
-          this.broadcastState()
-        }
-      }
-    }, 10000)
-
-    // 20s Total: auto-resolve if still not selected
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.resolveNightTimeout()
-        this.transitionTo('DAWN_COOLDOWN')
-      }
-    }, 20000)
+    this.after(seconds * 1000, () => {
+      this.resolveNightTimeout()
+      this.transitionTo('DAWN_COOLDOWN')
+    })
   }
 
-  /**
-   * AFK resolution after warning: randomly select an innocent non-mafia player
-   */
+  /** May this doctor protect this target tonight? */
+  doctorCanSave(doctorId, targetId) {
+    const room = this.room
+    const target = room.players.get(targetId)
+    if (!target || !target.isAlive) return false
+    const state = room.doctorStates.get(doctorId) || { lastSavedId: null, selfSaveUsed: false }
+    if (!room.settings.doctorConsecutiveSave && state.lastSavedId === targetId) return false
+    if (targetId === doctorId) {
+      if (room.settings.doctorSelfSaveRule === 'never') return false
+      if (room.settings.doctorSelfSaveRule === 'once' && state.selfSaveUsed) return false
+    }
+    return true
+  }
+
+  /** Night ended with missing actions: AFK Mafia strike a random innocent; AFK doctors protect a random valid player. */
   resolveNightTimeout() {
-    const livingMafias = Array.from(this.room.players.values()).filter((p) => p.isAlive && p.role === 'MAFIA')
-    const mafiaPicks = livingMafias.map((m) => this.room.nightActions.mafiaTargets.get(m.id)).filter(Boolean)
-
-    if (mafiaPicks.length === 0) {
-      // Pick random living non-mafia player
-      const eligibleTargets = Array.from(this.room.players.values()).filter(
-        (p) => p.isAlive && p.role !== 'MAFIA'
-      )
-      if (eligibleTargets.length > 0) {
-        const randomTarget = eligibleTargets[Math.floor(Math.random() * eligibleTargets.length)]
-        console.log(`[Room ${this.room.code}] AFK Mafia penalty: randomly targeted ${randomTarget.name}`)
-        for (const m of livingMafias) {
-          this.room.nightActions.mafiaTargets.set(m.id, randomTarget.id)
-        }
-        this.room.nightActions.mafiaConsensusTarget = randomTarget.id
-      }
-    }
-
-    // If Doctor did not select before warning ended: randomly pick an eligible living player
-    const doctor = Array.from(this.room.players.values()).find((p) => p.isAlive && p.role === 'DOCTOR')
-    if (doctor && !this.room.nightActions.doctorTarget) {
-      const eligibleHeal = Array.from(this.room.players.values()).filter((p) => p.isAlive)
-      if (eligibleHeal.length > 0) {
-        const randomHeal = eligibleHeal[Math.floor(Math.random() * eligibleHeal.length)]
-        this.room.nightActions.doctorTarget = randomHeal.id
-      }
-    }
-  }
-
-  /**
-   * Phase 4: DAWN_COOLDOWN (3s)
-   * Resolves Mafia consensus and Doctor save
-   */
-  handleDawnCooldownPhase(duration) {
-    this.room.timeline = this.room.timeline || []
-    this.room.gameLog = this.room.gameLog || []
-
-    // 1. Resolve Mafia target
-    const mafiaTargets = Array.from(this.room.nightActions.mafiaTargets.values())
-    let resolvedMafiaTarget = null
-
-    if (mafiaTargets.length > 0) {
-      const counts = {}
-      for (const t of mafiaTargets) {
-        counts[t] = (counts[t] || 0) + 1
-      }
-
-      // Check consensus
-      const uniqueTargets = Object.keys(counts)
-      if (uniqueTargets.length === 1) {
-        resolvedMafiaTarget = uniqueTargets[0]
-      } else if (uniqueTargets.length === 2 && counts[uniqueTargets[0]] === counts[uniqueTargets[1]]) {
-        // 50/50 random tie-breaker between split targets
-        resolvedMafiaTarget = Math.random() < 0.5 ? uniqueTargets[0] : uniqueTargets[1]
-      } else {
-        // Target with highest votes
-        resolvedMafiaTarget = uniqueTargets.reduce((a, b) => counts[a] > counts[b] ? a : b)
-      }
-    }
-
-    // 2. Resolve Doctor save
-    const doctorTarget = this.room.nightActions.doctorTarget
-    let victimDied = false
-    let killedPlayerId = null
-    let wasSaved = false
-
-    if (resolvedMafiaTarget) {
-      if (doctorTarget && doctorTarget === resolvedMafiaTarget) {
-        // Clutch save!
-        wasSaved = true
-        this.room.timeline.push({
-          round: this.room.roundNumber,
-          type: 'DOCTOR_SAVE',
-          targetId: doctorTarget,
-          targetName: this.room.players.get(doctorTarget)?.name || 'Unknown',
-          description: `Doctor protected ${this.room.players.get(doctorTarget)?.name || 'a player'} from Mafia attack!`,
-        })
-      } else {
-        victimDied = true
-        killedPlayerId = resolvedMafiaTarget
-        const victim = this.room.players.get(killedPlayerId)
-        if (victim) {
-          victim.isAlive = false
-          victim.eliminatedReason = 'KILLED_BY_MAFIA'
-          // Revoke publishing on LiveKit immediately
-          updateParticipantPermissions(this.room.code, victim.id, {
-            canPublish: false,
-            canSubscribe: true,
-            canPublishData: false,
-          })
-        }
-        this.room.timeline.push({
-          round: this.room.roundNumber,
-          type: 'NIGHT_KILL',
-          targetId: killedPlayerId,
-          targetName: victim?.name || 'Unknown',
-          description: `${victim?.name || 'A player'} was killed in the night.`,
-        })
-      }
-    } else {
-      // AFK Mafia - no one died
-      this.room.timeline.push({
-        round: this.room.roundNumber,
-        type: 'PEACEFUL_NIGHT',
-        description: 'The city slept peacefully without incident.',
+    const actions = this.room.nightActions
+    const mafias = this.living('MAFIA')
+    const validPicks = mafias
+      .map((m) => actions.mafiaTargets.get(m.id))
+      .filter((id) => {
+        const t = this.room.players.get(id)
+        return t && t.isAlive && t.role !== 'MAFIA'
       })
-    }
-
-    // Update Doctor state for next night
-    if (doctorTarget) {
-      this.room.doctorState.lastSavedId = doctorTarget
-      const doctorPlayer = Array.from(this.room.players.values()).find((p) => p.role === 'DOCTOR')
-      if (doctorPlayer && doctorTarget === doctorPlayer.id) {
-        this.room.doctorState.selfSaveUsed = true
-      }
-    } else {
-      this.room.doctorState.lastSavedId = null
-    }
-
-    this.room.lastNightResult = {
-      victimId: killedPlayerId,
-      victimName: killedPlayerId ? this.room.players.get(killedPlayerId)?.name : null,
-      saved: wasSaved,
-    }
-
-    // 3. Resolve Civilian Night Whispers (Most Suspected Player)
-    const suspectCounts = {}
-    if (this.room.nightActions?.villagerNotes) {
-      for (const targetId of this.room.nightActions.villagerNotes.values()) {
-        if (targetId) {
-          suspectCounts[targetId] = (suspectCounts[targetId] || 0) + 1
-        }
+    if (mafias.length && validPicks.length === 0) {
+      const target = randomItem(this.players.filter((p) => p.isAlive && p.role !== 'MAFIA'))
+      if (target) {
+        for (const m of mafias) actions.mafiaTargets.set(m.id, target.id)
+        actions.mafiaConsensusTarget = target.id
+        this.room.logger?.debug(`[Mafia ${this.room.code}] AFK Mafia: random target ${target.name}`)
       }
     }
-    let topSuspectId = null
-    let maxSuspectCount = 0
-    for (const [targetId, count] of Object.entries(suspectCounts)) {
-      if (count > maxSuspectCount) {
-        maxSuspectCount = count
-        topSuspectId = targetId
-      }
+    for (const doctor of this.living('DOCTOR')) {
+      if (actions.doctorTargets.has(doctor.id)) continue
+      const options = this.players.filter((p) => p.isAlive && this.doctorCanSave(doctor.id, p.id))
+      const pick = randomItem(options)
+      if (pick) actions.doctorTargets.set(doctor.id, pick.id)
     }
-    this.room.mostSuspectedPlayerId = maxSuspectCount > 0 ? topSuspectId : null
-    this.room.mostSuspectedCount = maxSuspectCount
-
-    const currentPhaseId = this.room.phaseId
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.transitionTo('MORNING_REVEAL')
-      }
-    }, duration * 1000)
   }
 
-  /**
-   * Phase 5: MORNING_REVEAL (5s)
-   */
-  handleMorningRevealPhase(duration) {
-    // Check win condition #1
-    const winResult = this.checkWinCondition()
-    if (winResult.gameOver) {
-      this.room.winner = winResult.winner
-      this.room.winReason = winResult.reason
-      const currentPhaseId = this.room.phaseId
-      this.timer = setTimeout(() => {
-        if (this.room.phaseId === currentPhaseId) {
-          this.transitionTo('GAME_OVER')
-        }
-      }, duration * 1000)
+  enterDawnCooldown(seconds) {
+    const room = this.room
+    const actions = room.nightActions
+
+    // 1. Mafia target: plurality of living Mafia picks; ties broken at random.
+    const counts = new Map()
+    for (const mafia of this.living('MAFIA')) {
+      const targetId = actions.mafiaTargets.get(mafia.id)
+      const target = room.players.get(targetId)
+      if (target && target.isAlive && target.role !== 'MAFIA') counts.set(targetId, (counts.get(targetId) || 0) + 1)
+    }
+    let victimTargetId = null
+    if (counts.size) {
+      const top = Math.max(...counts.values())
+      victimTargetId = randomItem([...counts].filter(([, c]) => c === top).map(([id]) => id))
+    }
+
+    // 2. Doctor protection: any living doctor covering the target saves them.
+    const protectedIds = new Set()
+    for (const doctor of this.living('DOCTOR')) {
+      const pick = actions.doctorTargets.get(doctor.id)
+      if (pick) protectedIds.add(pick)
+    }
+
+    let killedId = null
+    let saved = false
+    if (victimTargetId) {
+      const victim = room.players.get(victimTargetId)
+      if (protectedIds.has(victimTargetId)) {
+        saved = true
+        this.timeline({
+          type: 'DOCTOR_SAVE',
+          targetId: victimTargetId,
+          targetName: victim.name,
+          description: `The Doctor protected ${victim.name} from the Mafia!`,
+        })
+      } else {
+        killedId = victimTargetId
+        victim.isAlive = false
+        victim.eliminatedReason = 'KILLED_BY_MAFIA'
+        this.timeline({
+          type: 'NIGHT_KILL',
+          targetId: victim.id,
+          targetName: victim.name,
+          description: `${victim.name} was killed in the night.`,
+        })
+      }
+    } else {
+      this.timeline({ type: 'PEACEFUL_NIGHT', description: 'The city slept peacefully.' })
+    }
+
+    // 3. Doctor memory for the "not the same player twice in a row" and "self-save once" rules.
+    for (const [doctorId, state] of room.doctorStates) {
+      const pick = actions.doctorTargets.get(doctorId) || null
+      state.lastSavedId = pick
+      if (pick && pick === doctorId) state.selfSaveUsed = true
+    }
+
+    room.lastNightResult = {
+      victimId: killedId,
+      victimName: killedId ? room.players.get(killedId)?.name : null,
+      saved,
+    }
+
+    // 4. Villager night notes → "Most suspected" tag (only when there is a clear leader).
+    const suspicion = new Map()
+    for (const villager of this.living('VILLAGER')) {
+      const targetId = actions.villagerNotes.get(villager.id)
+      const target = room.players.get(targetId)
+      if (target && target.isAlive) suspicion.set(targetId, (suspicion.get(targetId) || 0) + 1)
+    }
+    room.mostSuspectedPlayerId = null
+    room.mostSuspectedCount = 0
+    if (suspicion.size) {
+      const top = Math.max(...suspicion.values())
+      const leaders = [...suspicion].filter(([, c]) => c === top)
+      if (leaders.length === 1) {
+        room.mostSuspectedPlayerId = leaders[0][0]
+        room.mostSuspectedCount = top
+      }
+    }
+
+    this.after(seconds * 1000, () => this.transitionTo('MORNING_REVEAL'))
+  }
+
+  enterMorningReveal(seconds) {
+    const result = this.checkWinCondition()
+    if (result.gameOver) {
+      this.room.winner = result.winner
+      this.room.winReason = result.reason
+      this.after(seconds * 1000, () => this.transitionTo('GAME_OVER'))
       return
     }
-
-    const currentPhaseId = this.room.phaseId
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.transitionTo('DAY_DISCUSSION')
-      }
-    }, duration * 1000)
+    this.after(seconds * 1000, () => this.transitionTo('DAY_DISCUSSION'))
   }
 
-  /**
-   * Phase 6: DAY_DISCUSSION (60s - 180s)
-   */
-  handleDayDiscussionPhase(duration) {
+  enterDayDiscussion(seconds) {
     this.room.readyToVote = new Set()
-
-    // Unmute living players, keep eliminated ghosts muted & video revoked
-    for (const player of this.room.players.values()) {
-      if (player.isAlive) {
-        muteParticipantAudio(this.room.code, player.id, false)
-      } else {
-        updateParticipantPermissions(this.room.code, player.id, {
-          canPublish: false,
-          canSubscribe: true,
-          canPublishData: false,
-        })
-      }
-    }
-
-    const currentPhaseId = this.room.phaseId
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.transitionTo('DAY_VOTING')
-      }
-    }, duration * 1000)
+    this.after(seconds * 1000, () => this.transitionTo('DAY_VOTING'))
   }
 
-  /**
-   * Phase 7: DAY_VOTING (25s)
-   */
-  handleDayVotingPhase(duration) {
+  enterDayVoting(seconds) {
     this.room.votes = new Map()
-
-    const currentPhaseId = this.room.phaseId
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.transitionTo('EXECUTION_REVEAL')
-      }
-    }, duration * 1000)
+    this.after(seconds * 1000, () => this.transitionTo('EXECUTION_REVEAL'))
   }
 
-  /**
-   * Phase 8: EXECUTION_REVEAL (5s)
-   */
-  handleExecutionRevealPhase(duration) {
-    this.room.timeline = this.room.timeline || []
-    this.room.gameLog = this.room.gameLog || []
-
-    const alivePlayers = Array.from(this.room.players.values()).filter((p) => p.isAlive)
-    const votes = this.room.votes || new Map()
-
-    // Tally votes
+  enterExecutionReveal(seconds) {
+    const room = this.room
     const tally = {}
-    const voterMap = {}
-    for (const [voterId, targetId] of votes.entries()) {
+    const voters = {}
+    for (const [voterId, targetId] of room.votes) {
+      const voter = room.players.get(voterId)
+      if (!voter || !voter.isAlive) continue
+      if (targetId !== 'SKIP') {
+        const target = room.players.get(targetId)
+        if (!target || !target.isAlive) continue
+      }
       tally[targetId] = (tally[targetId] || 0) + 1
-      if (!voterMap[targetId]) voterMap[targetId] = []
-      const voter = this.room.players.get(voterId)
-      if (voter) voterMap[targetId].push(voter.name)
+      ;(voters[targetId] ||= []).push(voter.name)
     }
+    room.lastExecutionTally = { counts: tally, voters }
 
-    this.room.lastExecutionTally = {
-      counts: tally,
-      voters: voterMap,
-    }
-
-    // Strict plurality calculation
-    let maxVotes = 0
     let leader = null
-    let isTie = false
-
+    let max = 0
+    let tie = false
     for (const [targetId, count] of Object.entries(tally)) {
-      if (count > maxVotes) {
-        maxVotes = count
+      if (count > max) {
+        max = count
         leader = targetId
-        isTie = false
-      } else if (count === maxVotes) {
-        isTie = true
+        tie = false
+      } else if (count === max) {
+        tie = true
       }
     }
 
     let executedId = null
-    if (!isTie && leader && leader !== 'SKIP' && maxVotes > 0) {
-      executedId = leader
-      const executed = this.room.players.get(executedId)
-      if (executed) {
-        executed.isAlive = false
-        executed.eliminatedReason = 'EXECUTED_BY_VOTE'
-        // Revoke LiveKit publish permissions
-        updateParticipantPermissions(this.room.code, executed.id, {
-          canPublish: false,
-          canSubscribe: true,
-          canPublishData: false,
-        })
-        this.room.timeline.push({
-          round: this.room.roundNumber,
-          type: 'DAY_EXECUTION',
-          targetId: executed.id,
-          targetName: executed.name,
-          votes: maxVotes,
-          description: `${executed.name} was executed by the town with ${maxVotes} votes.`,
-        })
-      }
+    if (leader && !tie && leader !== 'SKIP') {
+      const executed = room.players.get(leader)
+      executed.isAlive = false
+      executed.eliminatedReason = 'EXECUTED_BY_VOTE'
+      executedId = executed.id
+      this.timeline({
+        type: 'DAY_EXECUTION',
+        targetId: executed.id,
+        targetName: executed.name,
+        votes: max,
+        description: `${executed.name} was voted out with ${max} vote${max === 1 ? '' : 's'}.`,
+      })
     } else {
-      this.room.timeline.push({
-        round: this.room.roundNumber,
+      this.timeline({
         type: 'DAY_NO_EXECUTION',
-        description: isTie ? 'Voting ended in a tie. No one was executed.' : 'Town chose to skip execution.',
+        description: tie ? 'The vote was tied, so nobody was voted out.' : 'The town chose not to vote anyone out.',
       })
     }
+    room.lastExecutedId = executedId
 
-    this.room.lastExecutedId = executedId
-
-    // Check win condition #2
-    const winResult = this.checkWinCondition()
-    if (winResult.gameOver) {
-      this.room.winner = winResult.winner
-      this.room.winReason = winResult.reason
-      const currentPhaseId = this.room.phaseId
-      this.timer = setTimeout(() => {
-        if (this.room.phaseId === currentPhaseId) {
-          this.transitionTo('GAME_OVER')
-        }
-      }, duration * 1000)
+    const result = this.checkWinCondition()
+    if (result.gameOver) {
+      room.winner = result.winner
+      room.winReason = result.reason
+      this.after(seconds * 1000, () => this.transitionTo('GAME_OVER'))
       return
     }
-
-    const currentPhaseId = this.room.phaseId
-    this.timer = setTimeout(() => {
-      if (this.room.phaseId === currentPhaseId) {
-        this.room.roundNumber += 1
-        this.transitionTo('NIGHT')
-      }
-    }, duration * 1000)
+    this.after(seconds * 1000, () => {
+      room.roundNumber += 1
+      this.transitionTo('NIGHT')
+    })
   }
 
-  /**
-   * Phase 9: GAME_OVER
-   */
-  handleGameOverPhase() {
-    console.log(`[Room ${this.room.code}] GAME_OVER: Winner is ${this.room.winner} (${this.room.winReason})`)
-
-    // Restore full publish permissions for all players (everyone can talk and show video again)
-    for (const player of this.room.players.values()) {
-      updateParticipantPermissions(this.room.code, player.id, {
-        canPublish: true,
-        canSubscribe: true,
-        canPublishData: true,
-      })
-      muteParticipantAudio(this.room.code, player.id, false)
-    }
-  }
-
-  /**
-   * Exact Win Condition Check
-   * Town Wins: aliveMafia === 0
-   * Mafia Wins: aliveMafia >= aliveNonMafia (Parity)
-   */
+  /** Town wins when no Mafia are alive; Mafia win at parity. */
   checkWinCondition() {
-    let aliveMafia = 0
-    let aliveNonMafia = 0
-
+    let mafia = 0
+    let others = 0
     for (const player of this.room.players.values()) {
-      if (player.isAlive) {
-        if (player.role === 'MAFIA') {
-          aliveMafia++
-        } else {
-          aliveNonMafia++
-        }
-      }
+      if (!player.isAlive) continue
+      if (player.role === 'MAFIA') mafia++
+      else others++
     }
-
-    if (aliveMafia === 0) {
-      return {
-        gameOver: true,
-        winner: 'VILLAGERS',
-        reason: 'All Mafia have been eliminated! The town is safe.',
-      }
-    }
-
-    if (aliveMafia >= aliveNonMafia) {
-      return {
-        gameOver: true,
-        winner: 'MAFIA',
-        reason: 'Mafia has achieved parity with the town! Mafia wins.',
-      }
-    }
-
+    if (mafia === 0) return { gameOver: true, winner: 'VILLAGERS', reason: 'All Mafia have been eliminated. The town is safe!' }
+    if (mafia >= others) return { gameOver: true, winner: 'MAFIA', reason: 'The Mafia now equal the town. Mafia wins!' }
     return { gameOver: false }
   }
 
-  /**
-   * Action: Mafia Target Pick
-   */
+  // ─── Player actions (every one validates phase, phaseId, actor and target) ───
+
+  inPhase(phase, phaseId) {
+    return this.room.phase === phase && this.room.phaseId === phaseId
+  }
+
   handleMafiaTarget(playerId, targetId, phaseId) {
-    if (this.room.phase !== 'NIGHT') return false
-    if (this.room.phaseId !== phaseId) return false
-
-    const player = this.room.players.get(playerId)
-    if (!player || !player.isAlive || player.role !== 'MAFIA') return false
-
-    const target = this.room.players.get(targetId)
+    if (!this.inPhase('NIGHT', phaseId)) return false
+    const room = this.room
+    const actor = room.players.get(playerId)
+    if (!actor || !actor.isAlive || actor.role !== 'MAFIA') return false
+    const target = room.players.get(targetId)
     if (!target || !target.isAlive || target.role === 'MAFIA') return false
 
-    this.room.nightActions.mafiaTargets.set(playerId, targetId)
+    room.nightActions.mafiaTargets.set(playerId, targetId)
+    const mafias = this.living('MAFIA')
+    const picks = mafias.map((m) => room.nightActions.mafiaTargets.get(m.id))
+    room.nightActions.mafiaConsensusTarget =
+      picks.length && picks.every((id) => id === targetId) ? targetId : null
 
-    // Check if all living Mafias agree
-    const livingMafias = Array.from(this.room.players.values()).filter((p) => p.isAlive && p.role === 'MAFIA')
-    const picks = livingMafias.map((m) => this.room.nightActions.mafiaTargets.get(m.id)).filter(Boolean)
-
-    if (picks.length === livingMafias.length && picks.every((id) => id === targetId)) {
-      this.room.nightActions.mafiaConsensusTarget = targetId
-    } else {
-      this.room.nightActions.mafiaConsensusTarget = null
-    }
-
-    this.broadcastState()
+    // Only Mafia need to see this; nobody else gets an update they could time.
+    room.sendStateTo(mafias.map((m) => m.id))
     return true
   }
 
-  /**
-   * Action: Doctor Save Pick
-   */
   handleDoctorSave(playerId, targetId, phaseId) {
-    if (this.room.phase !== 'NIGHT') return false
-    if (this.room.phaseId !== phaseId) return false
-
-    const player = this.room.players.get(playerId)
-    if (!player || !player.isAlive || player.role !== 'DOCTOR') return false
-
-    const target = this.room.players.get(targetId)
-    if (!target || !target.isAlive) return false
-
-    // Consecutive save rule
-    if (!this.room.settings.doctorConsecutiveSave && this.room.doctorState.lastSavedId === targetId) {
-      return false
-    }
-
-    // Self-save rule
-    if (targetId === playerId) {
-      if (this.room.settings.doctorSelfSaveRule === 'never') return false
-      if (this.room.settings.doctorSelfSaveRule === 'once' && this.room.doctorState.selfSaveUsed) return false
-    }
-
-    this.room.nightActions.doctorTarget = targetId
-    this.broadcastState()
+    if (!this.inPhase('NIGHT', phaseId)) return false
+    const actor = this.room.players.get(playerId)
+    if (!actor || !actor.isAlive || actor.role !== 'DOCTOR') return false
+    if (!this.doctorCanSave(playerId, targetId)) return false
+    this.room.nightActions.doctorTargets.set(playerId, targetId)
+    this.room.sendStateTo([playerId])
     return true
   }
 
-  /**
-   * Action: Villager Dummy Note
-   */
   handleVillagerNote(playerId, targetId, phaseId) {
-    if (this.room.phase !== 'NIGHT') return false
-    if (this.room.phaseId !== phaseId) return false
-
-    const player = this.room.players.get(playerId)
-    if (!player || !player.isAlive || player.role !== 'VILLAGER') return false
-
+    if (!this.inPhase('NIGHT', phaseId)) return false
+    const actor = this.room.players.get(playerId)
+    if (!actor || !actor.isAlive || actor.role !== 'VILLAGER') return false
+    const target = this.room.players.get(targetId)
+    if (!target || !target.isAlive || target.id === playerId) return false
     this.room.nightActions.villagerNotes.set(playerId, targetId)
+    this.room.sendStateTo([playerId])
     return true
   }
 
-  /**
-   * Action: Ready to Vote in Discussion
-   */
   handleReadyToVote(playerId, phaseId) {
-    if (this.room.phase !== 'DAY_DISCUSSION') return false
-    if (this.room.phaseId !== phaseId) return false
-
+    if (!this.inPhase('DAY_DISCUSSION', phaseId)) return false
     const player = this.room.players.get(playerId)
     if (!player || !player.isAlive) return false
+    const ready = this.room.readyToVote
+    if (ready.has(playerId)) ready.delete(playerId)
+    else ready.add(playerId)
+    if (!this.checkReadyMajority()) this.room.broadcastSanitizedState()
+    return true
+  }
 
-    if (this.room.readyToVote.has(playerId)) {
-      this.room.readyToVote.delete(playerId)
-    } else {
-      this.room.readyToVote.add(playerId)
-    }
-
-    const aliveCount = Array.from(this.room.players.values()).filter((p) => p.isAlive).length
-    if (this.room.readyToVote.size > aliveCount / 2) {
-      // Majority ready -> fast-forward to voting
+  /** A strict majority of living players skipping ahead ends the discussion early. */
+  checkReadyMajority() {
+    if (this.room.phase !== 'DAY_DISCUSSION') return false
+    const alive = this.living()
+    const ready = alive.filter((p) => this.room.readyToVote.has(p.id)).length
+    if (alive.length && ready > alive.length / 2) {
       this.transitionTo('DAY_VOTING')
       return true
     }
-
-    this.broadcastState()
-    return true
+    return false
   }
 
-  /**
-   * Action: Cast Day Vote
-   */
   handleCastVote(playerId, targetId, phaseId) {
-    if (this.room.phase !== 'DAY_VOTING') return false
-    if (this.room.phaseId !== phaseId) return false
-
-    const player = this.room.players.get(playerId)
-    if (!player || !player.isAlive) return false
-
+    if (!this.inPhase('DAY_VOTING', phaseId)) return false
+    const room = this.room
+    const voter = room.players.get(playerId)
+    if (!voter || !voter.isAlive) return false
     if (targetId !== 'SKIP') {
-      const target = this.room.players.get(targetId)
-      if (!target || !target.isAlive) return false
+      const target = room.players.get(targetId)
+      if (!target || !target.isAlive || target.id === playerId) return false
     }
-
-    this.room.votes.set(playerId, targetId)
-    this.broadcastState()
-
-    // Auto-advance if all living players have voted
-    const alivePlayers = Array.from(this.room.players.values()).filter((p) => p.isAlive)
-    if (this.room.votes.size >= alivePlayers.length) {
-      // Small 2-3s delay before resolving
-      if (this.timer) clearTimeout(this.timer)
-      const currentPhaseId = this.room.phaseId
-      this.timer = setTimeout(() => {
-        if (this.room.phaseId === currentPhaseId) {
-          this.transitionTo('EXECUTION_REVEAL')
-        }
-      }, 2500)
-    }
-
+    room.votes.set(playerId, targetId)
+    room.broadcastSanitizedState()
+    this.checkAllVoted()
     return true
   }
 
-  /**
-   * Handle permanent disconnect of a player
-   */
-  handlePlayerPermanentDisconnect(playerId) {
-    const player = this.room.players.get(playerId)
+  /** When every connected living player has voted, reveal after a short beat instead of waiting out the clock. */
+  checkAllVoted() {
+    if (this.room.phase !== 'DAY_VOTING') return
+    const expected = this.living().filter((p) => !p.isDisconnected)
+    if (expected.length && expected.every((p) => this.room.votes.has(p.id))) {
+      this.after(VOTE_FAST_FORWARD_MS, () => this.transitionTo('EXECUTION_REVEAL'), 'fastForwardTimer')
+    }
+  }
+
+  /** The player left for good (explicit leave, kick, or the reconnect grace period ran out). */
+  handlePlayerLeft(playerId, reason = 'DISCONNECTED') {
+    const room = this.room
+    const player = room.players.get(playerId)
     if (!player) return
+    removeParticipant(room.code, playerId)
+    this.forgetMedia(playerId)
 
-    console.log(`[Room ${this.room.code}] Player ${player.name} (${playerId}) permanently disconnected.`)
-    updateParticipantPermissions(this.room.code, playerId, {
-      canPublish: false,
-      canSubscribe: false,
-      canPublishData: false,
-    })
-
-    if (this.room.phase === 'LOBBY') {
-      this.room.players.delete(playerId)
-      if (this.room.hostId === playerId) {
-        this.room.autoPromoteHost()
-      }
-    } else if (this.room.phase !== 'GAME_OVER') {
-      if (player.isAlive) {
-        player.isAlive = false
-        player.eliminatedReason = 'DISCONNECTED'
-        this.room.timeline.push({
-          round: this.room.roundNumber,
-          type: 'DISCONNECT_ELIMINATION',
-          targetId: player.id,
-          targetName: player.name,
-          description: `${player.name} was disconnected and eliminated.`,
-        })
-
-        // Immediate win check if alive player disconnected
-        const winResult = this.checkWinCondition()
-        if (winResult.gameOver) {
-          this.room.winner = winResult.winner
-          this.room.winReason = winResult.reason
-          this.transitionTo('GAME_OVER')
-          return
-        }
-      }
+    if (room.phase === 'LOBBY' || room.phase === 'GAME_OVER') {
+      room.removePlayer(playerId)
+      room.broadcastSanitizedState()
+      return
     }
 
-    this.broadcastState()
+    player.left = true
+    player.isDisconnected = true
+    room.readyToVote?.delete(playerId)
+    if (player.isAlive) {
+      player.isAlive = false
+      player.eliminatedReason = reason === 'LEFT' ? 'LEFT_GAME' : 'DISCONNECTED'
+      this.timeline({
+        type: 'DISCONNECT_ELIMINATION',
+        targetId: player.id,
+        targetName: player.name,
+        description: `${player.name} ${reason === 'LEFT' ? 'left the game' : 'lost connection'} and was eliminated.`,
+      })
+      const result = this.checkWinCondition()
+      if (result.gameOver) {
+        room.winner = result.winner
+        room.winReason = result.reason
+        if (room.hostId === playerId) room.promoteHost()
+        this.transitionTo('GAME_OVER')
+        return
+      }
+    }
+    if (room.hostId === playerId) room.promoteHost()
+    if (this.checkReadyMajority()) return
+    this.checkAllVoted()
+    this.syncMedia()
+    room.broadcastSanitizedState()
   }
 }
