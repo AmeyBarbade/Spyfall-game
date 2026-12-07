@@ -76,7 +76,10 @@ export function createGameServer({ config, razorpayFetch, wordsFetch, logger = c
     imposter.rooms.stop()
     Object.values(limiters).forEach((l) => l.stop())
     app.stopLimiters()
-    await new Promise((resolve) => io.close(() => resolve()))
+    const closing = new Promise((resolve) => io.close(() => resolve()))
+    httpServer.closeIdleConnections?.()
+    setTimeout(() => httpServer.closeAllConnections?.(), 2000).unref()
+    await closing
   }
 
   return { app, httpServer, io, passService, wordBank, mafia, imposter, logger, close }
