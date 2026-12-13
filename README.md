@@ -1,156 +1,117 @@
-# Imposter Party & Multiplayer Video Mafia
+# Imposter & Mafia: Party Games
 
-Live Web Application hosting both **Imposter: The Party Game** and the new **Multiplayer Video Mafia** with an automated Server Moderator ("God") and LiveKit WebRTC video calling.
+Two social-deduction party games in the browser, no app install:
 
-A tab toggle at the middle-top allows seamless switching between **🕵️ Imposter** and **🎭 Mafia** without interfering with either game's state or files.
+- **🕵️ Imposter**: everyone gets the secret word except the imposter. Play **pass-and-play on one phone (free)** or **online, each on their own phone**.
+- **🎭 Mafia**: a video game night with an automatic moderator (the server runs every phase, timer and vote). Video runs on LiveKit.
 
----
-
-## 🎭 Multiplayer Video Mafia Overview
-
-Multiplayer Video Mafia is a production-ready, mobile-first real-time social deduction web game:
-- **Two-Plane Architecture**: Control Plane (Node.js + Socket.io authoritative FSM) strictly separated from the Media Plane (LiveKit SFU).
-- **Interactive Video Grid**: Every living player's live camera tile acts directly as their interactive game card for Night targeting and Day voting.
-- **Authoritative Server God**: Automated 9-phase finite state machine with server-enforced permissions, anti-cheat role isolation, and instant dual win checks.
-- **Deferred LiveKit Credentials & Automatic Mock Video Mode**: Playtest immediately across multiple browser tabs without any API keys. When ready, simply add your LiveKit credentials to `server/.env` to go live with WebRTC video.
+**How it makes money:** the host buys a **24-hour Party Pass (₹49 by default, via Razorpay)** to create online Imposter rooms and Mafia video rooms. Friends join free with the room code or invite link. Pass-and-play stays free so new people can try it.
 
 ---
 
-## 🚀 Quick Start (Local Multi-Tab Playtesting)
+## Run it on your laptop
 
-### 1. Start the Mafia Backend Server
-In a terminal:
+Needs Node.js 20.19+ (22 recommended).
+
 ```bash
-cd server
-npm install
-npm run dev
+npm run install:all        # installs the site and the server
+cp server/.env.example server/.env
+npm run dev:server         # terminal 1: game server on http://localhost:3001
+npm run dev                # terminal 2: site on http://localhost:5173
 ```
-The server starts on port `3001` (health endpoint: `http://localhost:3001/health`).
-By default, it runs in **Mock Video Mode** if LiveKit keys are not present, logging participant permission calls cleanly to the console.
 
-To run the automated 18-point edge-case test suite:
+Open http://localhost:5173. Phones on the same Wi-Fi can open `http://<your-laptop-ip>:5173`. Vite forwards `/api` and sockets to the game server, so it behaves exactly like production.
+
+With an empty `.env` everything still works: passes are off (all modes free) and Mafia uses Mock Video Mode (avatars instead of cameras). To try the paywall locally without Razorpay, set `FREE_PASS_CODES=TEST24` and use that code in the pass window.
+
+## Deploy (Render, about 10 minutes)
+
+The server serves the built site, the API and the game sockets from **one** web service.
+
+1. Push this branch to GitHub.
+2. Render → **New → Blueprint** → pick the repo. It reads `render.yaml` and creates the service (Starter plan, $7/mo; the free plan sleeps after 15 minutes and drops games in progress).
+3. Fill in the environment variables it asks for (see the table below). `PASS_TOKEN_SECRET` is generated for you; **never change it after launch**, or active passes stop working.
+4. Open `https://<your-service>.onrender.com/health`: you should see `"status":"ok"`.
+5. Add your own domain under Settings → Custom Domains, then set `PUBLIC_URL` to it.
+
+Elsewhere: the `Dockerfile` runs on Railway, Fly.io or any VPS (`docker build -t party-games . && docker run -p 3001:3001 --env-file server/.env party-games`). Any Node host also works with build `npm ci --include=dev && npm ci --prefix server --omit=dev && npm run build` and start `npm start`.
+
+### Environment variables (`server/.env` or your host's settings)
+
+| Variable | What it is |
+| --- | --- |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | From Razorpay Dashboard → Account & Settings → API Keys. Start with `rzp_test_…` keys. |
+| `PASS_TOKEN_SECRET` | Long random string that signs passes (required in production when passes are on). |
+| `PASS_PRICE_INR`, `PASS_HOURS` | Price and validity. Default ₹49 for 24 hours. |
+| `FREE_PASS_CODES` | Optional free codes for friends/influencers, e.g. `FRIENDS24,INSTA@2027-01-31`. |
+| `REQUIRE_PASS` | Set `false` to make everything free. |
+| `PUBLIC_URL` | Your site address, shown on the policy pages. |
+| `SUPPORT_EMAIL`, `SUPPORT_PHONE`, `BUSINESS_ADDRESS`, `BUSINESS_LEGAL_NAME`, `BRAND_NAME` | Shown on /contact, /terms, /refunds. Razorpay checks these. |
+| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | LiveKit Cloud project for Mafia video. Without them Mafia runs in Mock Video Mode. |
+| `SHEET_CSV_URL` | Published-to-web CSV of your Google Sheet word list (defaults to the current sheet). |
+
+## Going live with Razorpay: checklist
+
+1. Sign up at razorpay.com and finish KYC (PAN + bank account).
+2. Deploy with **test keys** first. Buy a pass with a test UPI ID / test card from Razorpay's docs, then try **Restore purchase** with the `pay_…` ID.
+3. Fill `SUPPORT_EMAIL`, `SUPPORT_PHONE`, `BUSINESS_ADDRESS` and **read** the policy pages: `/terms`, `/privacy`, `/refunds`, `/delivery`, `/contact`. They are a starting point you should adjust to your situation, not legal advice. Razorpay reviews them during website verification.
+4. In Razorpay → Settings → Payment Capture, keep **automatic capture** on (the server also captures as a fallback).
+5. Swap to `rzp_live_…` keys and redeploy.
+
+How passes work: no database is needed. After payment the server checks the payment with Razorpay and gives the browser a signed pass. If the tab closes mid-payment, the pass is recovered automatically on the next visit. On a new phone the buyer can restore with the payment ID from the receipt plus the email or phone used to pay. A pass always expires 24 hours after the payment, however often it is restored.
+
+## Costs to watch
+
+- **LiveKit** (Mafia video) is free up to 5,000 participant-minutes a month, about 20 eight-player games. After that you need a paid LiveKit plan, so check usage before marketing Mafia heavily.
+- **Render** Starter: $7/month. **Razorpay**: around 2% per payment.
+
+## Tests
+
 ```bash
-cd server
-npm test
+npm test            # 30 server tests: game rules, anti-cheat, reconnects, payments against a fake Razorpay, full socket games
+npm run lint
+# Browser tests (play Imposter and Mafia across 3 browsers):
+npm i -D playwright && npx playwright install chromium
+npm run build && FREE_PASS_CODES=TEST24 npm start    # terminal 1
+npm run test:e2e                                     # terminal 2
 ```
 
-### 2. Start the Frontend Client
-In a separate terminal:
-```bash
-# from root repository
-npm install
-npm run dev
-```
-Open `http://localhost:5173` in your browser.
-
-### 3. Multi-Tab Testing
-1. Toggle the middle-top pill to **🎭 Mafia**.
-2. Enter a player name (e.g. `Host`) and click **Create New Mafia Room**.
-3. Pass the **Green Room Check** and tap **Join Table & Enable Audio/Video**.
-4. Open 2–4 incognito or separate browser tabs to `http://localhost:5173?game=mafia&room=CODE`.
-5. Enter distinct names in each tab and join the table.
-6. In **Mock Video Mode**, click **Simulate Mic** in the top banner of any tab to test the golden active-speaker ring.
-7. In the Host lobby, you can enable **Dev Mode (Allow 3 Players)** under Host Settings to test the full 9-phase match cycle with 3 players, or gather 5+ players for standard competitive scaling.
-
----
-
-## 🔑 Activating Real WebRTC Video (LiveKit Cloud)
-
-When you are ready to enable real live WebRTC camera and microphone streaming, paste your 3 LiveKit credentials into `server/.env`:
-
-```env
-# server/.env
-PORT=3001
-CLIENT_URL=http://localhost:5173
-
-# LiveKit Cloud Credentials:
-LIVEKIT_URL=wss://your-project-name.livekit.cloud
-LIVEKIT_API_KEY=your_livekit_api_key_here
-LIVEKIT_API_SECRET=your_livekit_api_secret_here
-```
-
-Restart the server (`npm run dev` in `server/`). The server will automatically detect the valid credentials, mint real JWTs, and stream 360p continuous video with zero renegotiation lag.
-
----
-
-## 🛡️ 18-Point Edge-Case & Anti-Cheat Guards
-
-1. **Ghost Video Spoiler Block**: Eliminated players lose BOTH audio and video publishing (`canPublish: false`) at the SFU level immediately; their tile turns grayscale with an `ELIMINATED` badge so they cannot mouth or gesture clues.
-2. **Role-Reveal Gasp Mute**: All microphones are server-muted during the 6s `ROLE_REVEAL` phase to prevent startled reactions from giving away roles.
-3. **Night Phone-Tapping Anti-Tell**: Villagers get an interactive "Night Watch" screen during Night so eye gaze and screen tapping look identical on camera across all roles.
-4. **Dead-Player Role Secrecy**: Eliminated ghosts do not learn who the Mafias are until `GAME_OVER`, preventing WhatsApp/offline side-channel leaks to living friends.
-5. **Anti-Cheat Payload Filter**: `sanitizeStateForPlayer` strips `role: null` for all other players in every WebSocket packet until `GAME_OVER`.
-6. **45-Second Reconnect Grace Window**: Stores session tokens in `localStorage`. Disconnected players display a pulsing `Reconnecting...` badge; returning within 45s seamlessly re-hydrates their exact state and LiveKit token.
-7. **Permanent Disconnect Resolution**: If the 45s timer expires mid-game, the player is eliminated (`DISCONNECTED`), LiveKit permissions are revoked, and an immediate Win Check is triggered.
-8. **Automatic Host Handover**: If the host disconnects permanently in `LOBBY` or `GAME_OVER`, host privileges automatically transfer to the earliest-joined connected player.
-9. **Mafia Consensus & Split Resolution**: Mafias see each other's live targeting; solid crimson `TARGET LOCKED` when both match. If timer expires while split, 50/50 random selection resolves the kill.
-10. **AFK Mafia Rule**: If neither Mafia selects a target before Night ends, no one dies ("The city slept peacefully").
-11. **Doctor Cooldown & 1x Self-Save**: Prevents saving the same player two nights in a row (`doctorConsecutiveSave: false`), and tracks `doctorSelfSaveUsed` for the 1x self-save rule.
-12. **Timer-Zero Packet Race Guard**: Every incoming action validates `phaseId === room.phaseId`; stale packets are discarded.
-13. **No Corpse Targeting**: Server strictly validates `actor.isAlive === true` and `target.isAlive === true` on all night actions and day votes.
-14. **Exact Dual Win-Check Logic**: Evaluated after both `MORNING_REVEAL` and `EXECUTION_REVEAL`: Town wins when `aliveMafia === 0`; Mafia wins when `aliveMafia >= aliveNonMafia` (parity).
-15. **Mobile Autoplay Unlock**: Mandatory Green Room user gesture explicitly calls `room.startAudio()` before entering the lobby.
-16. **Camera Fallback**: Denied or unavailable webcams seamlessly fall back to styled avatar tiles with active-speaker rings.
-17. **App-Switch Visibility Badge**: Tab minimization broadcasts an `Away` status pill without kicking the player.
-18. **Instant Zero-Lag Rematch**: Clicking "Play Again" in `GAME_OVER` resets state back to `LOBBY` and restores LiveKit permissions without closing or recreating the room.
-
----
-
-## 🏛️ 9-Phase Finite State Machine (FSM)
-
-| # | Phase | LiveKit Permissions | Key Actions & Logic |
-|---|---|---|---|
-| 1 | **LOBBY** | All: Mic ON, Cam ON | 4-char room code, rule toggles, ready check, host start. |
-| 2 | **ROLE_REVEAL** (6s) | Mics SERVER-MUTED; Cams ON | Fisher-Yates role assignment, partner reveal for Mafia. |
-| 3 | **NIGHT** (25s) | Mics SERVER-MUTED; Cams ON | Simultaneous actions: Mafia kill sync, Doctor save, Villager note. |
-| 4 | **DAWN_COOLDOWN** (3s) | Mics SERVER-MUTED; Inputs LOCKED | Consensus resolution, 50/50 split resolution, Doctor clutch check. |
-| 5 | **MORNING_REVEAL** (5s) | Mics SERVER-MUTED; Victim revoked | Announce night casualty. Win Check #1. |
-| 6 | **DAY_DISCUSSION** (120s) | Living: UNMUTED; Ghosts: REVOKED | Open video debate. Majority "Ready to Vote" fast-forwards. |
-| 7 | **DAY_VOTING** (25s) | Living: UNMUTED; Ghosts: REVOKED | Plurality vote on tiles or Skip. Auto-advances when all voted. |
-| 8 | **EXECUTION_REVEAL** (5s) | Living: UNMUTED; Executed revoked | Transparent vote tally, strict plurality eliminates. Win Check #2. |
-| 9 | **GAME_OVER** | EVERYONE UNMUTED + Cams RESTORED | Full role reveal, timeline with clutch saves, "Play Again" rematch. |
-
----
-
-## 📁 Repository Structure
+## How it's built
 
 ```
-├── README.md                     # Complete project documentation & setup guide
-├── index.html                    # Root HTML
-├── vite.config.js                # Vite configuration
-├── package.json                  # Root React dependencies
-├── server/                       # Mafia Control Plane & Media Service
-│   ├── package.json              # Server dependencies (Express, Socket.io, LiveKit SDK)
-│   ├── .env.example              # LiveKit credentials template
-│   ├── .env                      # Local server environment config
-│   ├── src/
-│   │   ├── index.js              # Express + Socket.io bootstrap & event routing
-│   │   ├── roomManager.js        # Room state, 4-char codes, session tokens, GC
-│   │   ├── stateMachine.js       # Authoritative 9-phase FSM & win checks
-│   │   ├── roleAllocator.js      # Cryptographic Fisher-Yates shuffle & role scaling
-│   │   ├── sanitizer.js          # sanitizeStateForPlayer anti-cheat payload filter
-│   │   └── livekitService.js     # LiveKit token minting & Mock Video Mode
-│   └── test/
-│       └── stateMachine.test.js  # Automated 18-point edge-case test suite
-└── src/
-    ├── main.jsx                  # Entry point rendering RootApp
-    ├── RootApp.jsx               # Top Middle Tab Toggle (🕵️ Imposter | 🎭 Mafia)
-    ├── App.jsx                   # UNTOUCHED Imposter Party Game
-    ├── components/               # UNTOUCHED Imposter components
-    ├── services/                 # UNTOUCHED Imposter services
-    └── mafia/                    # New Mafia Game Frontend
-        ├── MafiaApp.jsx          # Mafia root container & night/day themes
-        ├── hooks/
-        │   ├── useGameSocket.js  # Socket.io, sessionToken recovery, away detection
-        │   └── useLiveKitRoom.js # LiveKit WebRTC room & Mock Video Mode
-        └── components/
-            ├── GreenRoom.jsx     # Pre-lobby cam/mic check & mobile audio unlock
-            ├── LobbyControls.jsx # Share link, rule toggles, ready button
-            ├── PhaseBanner.jsx   # Top editorial status bar & UTC countdown
-            ├── VideoGrid.jsx     # Responsive mobile-first clickable tile grid
-            ├── PlayerTile.jsx    # Live video tile, speaker ring, target/vote card
-            ├── RoleRevealModal.jsx # 6s dramatic role reveal modal
-            ├── NightActionBar.jsx # Docked bottom bar with anti-tell tapping
-            ├── GameOverSummary.jsx # Full role reveal & rematch timeline
-            └── DemoBanner.jsx    # Mock mode banner with simulate speaking toggle
+src/                      React + Vite + Tailwind site
+  App.jsx                 Imposter (pass-and-play state + online screens driven by the server)
+  imposter/               online Imposter connection hook
+  mafia/                  Mafia client (video grid, phases, LiveKit hook)
+  components/PassProvider Party Pass sheet (Razorpay checkout, restore, codes)
+server/src/
+  index.js / server.js    Express + Socket.io bootstrap (namespaces /mafia and /imposter)
+  app.js                  static site, /api, /health, policy pages, security headers
+  mafia/                  9-phase state machine, rooms, anti-cheat state filter, LiveKit permissions
+  imposter/               online Imposter rooms + the original rules (rules.js)
+  payments/               Razorpay client, pass service, signed pass tokens
+  words/                  Google Sheet word bank with a built-in fallback list
+  legal/                  Terms / Privacy / Refunds / Delivery / Contact pages
 ```
+
+Game state lives in the server's memory. Two consequences:
+- **Run one instance only** (don't scale horizontally).
+- **A redeploy ends games in progress.** Deploy when nobody is playing.
+
+### Mafia phases
+
+| Phase | Length | Mics |
+| --- | --- | --- |
+| LOBBY | until host starts | on |
+| ROLE_REVEAL | 6s | off |
+| NIGHT | host setting (20s default; last 10s are the final warning) | off |
+| DAWN_COOLDOWN | 3s | off |
+| MORNING_REVEAL | 5s | off |
+| DAY_DISCUSSION | host setting (120s default), or earlier if most players tap "ready to vote" | living players on |
+| DAY_VOTING | 25s, or 2.5s after everyone has voted | living players on |
+| EXECUTION_REVEAL | 5s | living players on |
+| GAME_OVER | until host taps Play Again | on |
+
+Mics are turned off on the phone itself and blocked on the server with LiveKit publish permissions, so nobody can talk at night even with a modified app. Eliminated players watch silently. If the Mafia don't pick a target in time, a random non-Mafia player is struck; a doctor who doesn't pick protects a random allowed player.
+
+Created by **Amey Barbade**.

@@ -1,0 +1,41 @@
+# Render Blueprint: New → Blueprint → pick this repo. One web service serves the site, API and sockets.
+services:
+  - type: web
+    name: party-games
+    runtime: node
+    plan: starter # the free plan sleeps after 15 min and drops games in progress
+    buildCommand: npm ci --include=dev && npm ci --prefix server --omit=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: PASS_TOKEN_SECRET
+        generateValue: true
+      - key: PASS_PRICE_INR
+        value: "49"
+      - key: PASS_HOURS
+        value: "24"
+      - key: PUBLIC_URL
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: SUPPORT_EMAIL
+        sync: false
+      - key: SUPPORT_PHONE
+        sync: false
+      - key: BUSINESS_ADDRESS
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: FREE_PASS_CODES
+        sync: false

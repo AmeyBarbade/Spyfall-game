@@ -1,6 +1,6 @@
 import { chromium } from 'playwright'
 
-const BASE = process.env.BASE || 'http://localhost:4100'
+const BASE = process.env.BASE || 'http://localhost:3001'
 const errors = []
 const browser = await chromium.launch()
 const mk = async (label) => {
