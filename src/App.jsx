@@ -339,8 +339,14 @@ export default function App({ onSessionChange }) {
 
   const handleOnlineNextRound = useCallback(async () => {
     const res = await runOnline(() => online.nextRound())
-    if (!res?.error) setScreen('category') // host picks the next word, as before
-  }, [online, runOnline])
+    if (res?.error) return
+    // After a page refresh the host's local game object is gone; rebuild it from the room.
+    setActiveGame(
+      (g) =>
+        g || { isOnline: true, players: [room?.me?.name || 'Host'], usedWords: [], numImposters: room?.numImposters, totalPlayers: room?.totalPlayers }
+    )
+    setScreen('category') // host picks the next word, as before
+  }, [online, runOnline, room])
 
   // Offline vote handler (supports single player or array of 2 players)
   const handleVoteOffline = useCallback((playerOrPlayers) => {
