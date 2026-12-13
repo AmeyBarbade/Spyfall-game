@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import { PlayerTile } from './PlayerTile'
 import { SkipForward } from 'lucide-react'
 

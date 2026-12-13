@@ -1,214 +1,172 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { io } from 'socket.io-client'
+import { connectSocket } from '../../lib/api'
 
-const SERVER_URL =
-  import.meta.env.VITE_SERVER_URL ||
-  (typeof window !== 'undefined' && window.location.hostname
-    ? `http://${window.location.hostname}:3001`
-    : 'http://localhost:3001')
+const KEYS = ['mafia_room_code', 'mafia_player_id', 'mafia_session_token']
+const store = {
+  get: (k) => {
+    try {
+      return localStorage.getItem(k)
+    } catch {
+      return null
+    }
+  },
+  set: (k, v) => {
+    try {
+      localStorage.setItem(k, v)
+    } catch {
+      // ignore
+    }
+  },
+  clear: () => KEYS.forEach((k) => {
+    try {
+      localStorage.removeItem(k)
+    } catch {
+      // ignore
+    }
+  }),
+}
 
+/** Socket connection to the "/mafia" namespace of the game server (same origin in production). */
 export function useGameSocket() {
   const [socket, setSocket] = useState(null)
   const [isConnected, setIsConnected] = useState(false)
   const [roomState, setRoomState] = useState(null)
-  const [playerId, setPlayerId] = useState(() => localStorage.getItem('mafia_player_id') || null)
-  const [roomCode, setRoomCode] = useState(() => localStorage.getItem('mafia_room_code') || null)
+  const [playerId, setPlayerId] = useState(() => store.get('mafia_player_id'))
+  const [roomCode, setRoomCode] = useState(() => store.get('mafia_room_code'))
   const [livekitAuth, setLivekitAuth] = useState(null)
   const [error, setError] = useState(null)
+  // Server clock minus phone clock, so countdowns are right even when a phone's clock is off.
+  const [clockOffset, setClockOffset] = useState(0)
 
   const socketRef = useRef(null)
+  const roomStateRef = useRef(null)
+
+  const resetSession = useCallback((message) => {
+    store.clear()
+    setRoomCode(null)
+    setPlayerId(null)
+    setRoomState(null)
+    roomStateRef.current = null
+    setLivekitAuth(null)
+    if (message) setError(message)
+  }, [])
+
+  const acceptSession = useCallback((res) => {
+    setRoomCode(res.roomCode)
+    setPlayerId(res.playerId)
+    setLivekitAuth(res.livekitAuth || null)
+    store.set('mafia_room_code', res.roomCode)
+    store.set('mafia_player_id', res.playerId)
+    store.set('mafia_session_token', res.sessionToken)
+  }, [])
 
   useEffect(() => {
-    const s = io(SERVER_URL, {
-      transports: ['websocket', 'polling'],
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000,
-    })
-
+    const s = connectSocket('/mafia')
     socketRef.current = s
     setSocket(s)
 
     s.on('connect', () => {
-      console.log('[Socket] Connected to server:', s.id)
       setIsConnected(true)
       setError(null)
-
-      // Auto-reconnect if sessionToken exists in localStorage
-      const savedCode = localStorage.getItem('mafia_room_code')
-      const savedToken = localStorage.getItem('mafia_session_token')
+      const savedCode = store.get('mafia_room_code')
+      const savedToken = store.get('mafia_session_token')
       if (savedCode && savedToken) {
         s.emit('room:reconnect', { roomCode: savedCode, sessionToken: savedToken }, (res) => {
           if (res?.success) {
-            setRoomCode(res.roomCode)
-            setPlayerId(res.playerId)
-            if (res.livekitAuth) setLivekitAuth(res.livekitAuth)
+            // Keep the same LiveKit token object if nothing changed, to avoid a needless video reconnect.
+            acceptSession(res)
           } else {
-            // Expired or invalid session
-            localStorage.removeItem('mafia_room_code')
-            localStorage.removeItem('mafia_session_token')
-            localStorage.removeItem('mafia_player_id')
+            resetSession(res?.code === 'ROOM_GONE' ? 'That room has closed.' : null)
           }
         })
       }
     })
 
-    s.on('disconnect', () => {
-      console.log('[Socket] Disconnected from server')
-      setIsConnected(false)
-    })
+    s.on('disconnect', () => setIsConnected(false))
+    s.on('connect_error', () => setError('Can’t reach the game server. Retrying…'))
 
-    s.on('connect_error', (err) => {
-      console.warn('[Socket] Connection error:', err.message)
-      setError('Cannot connect to game server. Ensure server is running on ' + SERVER_URL)
+    s.on('state:sync', (state) => {
+      if (typeof state?.serverNow === 'number') setClockOffset(state.serverNow - Date.now())
+      roomStateRef.current = state
+      setRoomState(state)
     })
-
-    s.on('state:sync', (sanitizedState) => {
-      setRoomState(sanitizedState)
+    s.on('room:kicked', () => resetSession('The host removed you from the room.'))
+    s.on('room:closed', () => resetSession('The room was closed.'))
+    s.on('session:replaced', () => {
+      setRoomState(null)
+      setError('You opened this game in another tab or device, so this one was disconnected.')
     })
+    s.on('server:restarting', () => setError('The server is restarting. You will reconnect in a moment.'))
 
-    // Listen to tab visibility changes (Edge Case #17: App switch away status)
     const handleVisibilityChange = () => {
-      const activeCode = localStorage.getItem('mafia_room_code')
-      if (activeCode && s.connected) {
-        s.emit('player:visibility', { roomCode: activeCode, isAway: document.hidden })
-      }
+      if (store.get('mafia_room_code') && s.connected) s.emit('player:visibility', { isAway: document.hidden })
     }
     document.addEventListener('visibilitychange', handleVisibilityChange)
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange)
+      s.removeAllListeners()
       s.disconnect()
     }
-  }, [])
+  }, [acceptSession, resetSession])
 
-  // Create room
-  const createRoom = useCallback((playerName, initialSettings = {}) => {
-    return new Promise((resolve, reject) => {
-      if (!socketRef.current) return reject(new Error('Socket not connected'))
-      socketRef.current.emit('room:create', { playerName, initialSettings }, (res) => {
-        if (res?.success) {
-          setRoomCode(res.roomCode)
-          setPlayerId(res.playerId)
-          if (res.livekitAuth) setLivekitAuth(res.livekitAuth)
-          localStorage.setItem('mafia_room_code', res.roomCode)
-          localStorage.setItem('mafia_player_id', res.playerId)
-          localStorage.setItem('mafia_session_token', res.sessionToken)
-          resolve(res)
-        } else {
-          setError(res?.error || 'Failed to create room')
-          reject(new Error(res?.error || 'Failed to create room'))
-        }
+  const call = useCallback((event, payload = {}) => {
+    return new Promise((resolve) => {
+      const s = socketRef.current
+      if (!s?.connected) return resolve({ error: 'Not connected to the game server yet.', code: 'OFFLINE' })
+      s.timeout(10000).emit(event, payload, (err, res) => {
+        resolve(err ? { error: 'The server didn’t respond. Check your connection.', code: 'TIMEOUT' } : res || {})
       })
     })
   }, [])
 
-  // Join room
-  const joinRoom = useCallback((code, playerName) => {
-    return new Promise((resolve, reject) => {
-      if (!socketRef.current) return reject(new Error('Socket not connected'))
-      socketRef.current.emit('room:join', { roomCode: code.toUpperCase(), playerName }, (res) => {
-        if (res?.success) {
-          setRoomCode(res.roomCode)
-          setPlayerId(res.playerId)
-          if (res.livekitAuth) setLivekitAuth(res.livekitAuth)
-          localStorage.setItem('mafia_room_code', res.roomCode)
-          localStorage.setItem('mafia_player_id', res.playerId)
-          localStorage.setItem('mafia_session_token', res.sessionToken)
-          resolve(res)
-        } else {
-          setError(res?.error || 'Failed to join room')
-          reject(new Error(res?.error || 'Failed to join room'))
-        }
-      })
-    })
-  }, [])
+  /** Resolves with the server reply; rejects with an Error carrying `.code` on failure. */
+  const callOrThrow = useCallback(
+    async (event, payload) => {
+      const res = await call(event, payload)
+      if (res?.success) return res
+      const err = new Error(res?.error || 'Something went wrong.')
+      err.code = res?.code
+      throw err
+    },
+    [call]
+  )
 
-  // Leave / Reset local session
+  const createRoom = useCallback(
+    async (playerName, initialSettings = {}, passToken) => {
+      try {
+        const res = await callOrThrow('room:create', { playerName, initialSettings, passToken })
+        acceptSession(res)
+        return res
+      } catch (err) {
+        if (err.code !== 'PASS_REQUIRED') setError(err.message)
+        throw err
+      }
+    },
+    [callOrThrow, acceptSession]
+  )
+
+  const joinRoom = useCallback(
+    async (code, playerName) => {
+      try {
+        const res = await callOrThrow('room:join', { roomCode: code.toUpperCase(), playerName })
+        acceptSession(res)
+        return res
+      } catch (err) {
+        setError(err.message)
+        throw err
+      }
+    },
+    [callOrThrow, acceptSession]
+  )
+
+  // Bug fix: leaving used to only clear this phone, leaving a "ghost" in the lobby that blocked Start.
   const leaveRoom = useCallback(() => {
-    localStorage.removeItem('mafia_room_code')
-    localStorage.removeItem('mafia_player_id')
-    localStorage.removeItem('mafia_session_token')
-    setRoomCode(null)
-    setPlayerId(null)
-    setRoomState(null)
-    setLivekitAuth(null)
-  }, [])
+    call('room:leave')
+    resetSession(null)
+  }, [call, resetSession])
 
-  // Lobby actions
-  const toggleReady = useCallback(() => {
-    if (!socketRef.current || !roomCode) return
-    socketRef.current.emit('lobby:toggleReady', { roomCode })
-  }, [roomCode])
-
-  const updateSettings = useCallback((newSettings) => {
-    if (!socketRef.current || !roomCode) return
-    socketRef.current.emit('lobby:updateSettings', { roomCode, settings: newSettings })
-  }, [roomCode])
-
-  const startGame = useCallback(() => {
-    return new Promise((resolve, reject) => {
-      if (!socketRef.current || !roomCode) return reject(new Error('Invalid state'))
-      socketRef.current.emit('game:start', { roomCode }, (res) => {
-        if (res?.success) resolve(res)
-        else reject(new Error(res?.error || 'Cannot start game'))
-      })
-    })
-  }, [roomCode])
-
-  // In-Game actions
-  const targetMafia = useCallback((targetId) => {
-    if (!socketRef.current || !roomCode || !roomState) return
-    socketRef.current.emit('night:mafiaTarget', {
-      roomCode,
-      phaseId: roomState.phaseId,
-      targetId,
-    })
-  }, [roomCode, roomState])
-
-  const saveDoctor = useCallback((targetId) => {
-    if (!socketRef.current || !roomCode || !roomState) return
-    socketRef.current.emit('night:doctorSave', {
-      roomCode,
-      phaseId: roomState.phaseId,
-      targetId,
-    })
-  }, [roomCode, roomState])
-
-  const noteVillager = useCallback((targetId) => {
-    if (!socketRef.current || !roomCode || !roomState) return
-    socketRef.current.emit('night:villagerNote', {
-      roomCode,
-      phaseId: roomState.phaseId,
-      targetId,
-    })
-  }, [roomCode, roomState])
-
-  const readyToVote = useCallback(() => {
-    if (!socketRef.current || !roomCode || !roomState) return
-    socketRef.current.emit('day:readyToVote', {
-      roomCode,
-      phaseId: roomState.phaseId,
-    })
-  }, [roomCode, roomState])
-
-  const castVote = useCallback((targetId) => {
-    if (!socketRef.current || !roomCode || !roomState) return
-    socketRef.current.emit('day:castVote', {
-      roomCode,
-      phaseId: roomState.phaseId,
-      targetId,
-    })
-  }, [roomCode, roomState])
-
-  const playAgain = useCallback(() => {
-    return new Promise((resolve, reject) => {
-      if (!socketRef.current || !roomCode) return reject(new Error('Invalid state'))
-      socketRef.current.emit('game:playAgain', { roomCode }, (res) => {
-        if (res?.success) resolve(res)
-        else reject(new Error(res?.error || 'Cannot reset game'))
-      })
-    })
-  }, [roomCode])
+  const phaseId = () => roomStateRef.current?.phaseId
 
   return {
     socket,
@@ -217,19 +175,21 @@ export function useGameSocket() {
     playerId,
     roomCode,
     livekitAuth,
+    clockOffset,
     error,
     setError,
     createRoom,
     joinRoom,
     leaveRoom,
-    toggleReady,
-    updateSettings,
-    startGame,
-    targetMafia,
-    saveDoctor,
-    noteVillager,
-    readyToVote,
-    castVote,
-    playAgain,
+    toggleReady: () => call('lobby:toggleReady'),
+    updateSettings: (settings) => call('lobby:updateSettings', { settings }),
+    kickPlayer: (targetId) => call('lobby:kick', { playerId: targetId }),
+    startGame: (passToken) => callOrThrow('game:start', { passToken }),
+    targetMafia: (targetId) => call('night:mafiaTarget', { phaseId: phaseId(), targetId }),
+    saveDoctor: (targetId) => call('night:doctorSave', { phaseId: phaseId(), targetId }),
+    noteVillager: (targetId) => call('night:villagerNote', { phaseId: phaseId(), targetId }),
+    readyToVote: () => call('day:readyToVote', { phaseId: phaseId() }),
+    castVote: (targetId) => call('day:castVote', { phaseId: phaseId(), targetId }),
+    playAgain: () => callOrThrow('game:playAgain'),
   }
 }

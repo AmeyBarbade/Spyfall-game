@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { Mic, MicOff, Video, VideoOff, Users, ArrowRight, ShieldCheck } from 'lucide-react'
+import { Mic, MicOff, Video, VideoOff, ArrowRight, ShieldCheck } from 'lucide-react'
 
 export function GreenRoom({
   playerName,

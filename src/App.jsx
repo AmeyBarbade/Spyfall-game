@@ -328,10 +328,10 @@ export default function App({ onSessionChange }) {
 
   const handleOnlineStartRound = useCallback(async () => {
     setBusy(true)
-    let res = await runOnline(() => online.startRound())
+    const res = await runOnline(() => online.startRound())
     if (res?.code === 'PASS_REQUIRED') {
       const token = await passRejected('Your Party Pass has expired. Renew it to keep hosting.')
-      if (token) res = await runOnline(() => online.startRound(token))
+      if (token) await runOnline(() => online.startRound(token))
     }
     setBusy(false)
   }, [online, runOnline, passRejected])

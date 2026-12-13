@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Target, Shield, Eye, Lock, Clock, AlertTriangle, BellRing, Sparkles } from 'lucide-react'
+import { Target, Shield, Eye, Lock, BellRing } from 'lucide-react'
 
 export function NightActionBar({
   localPlayer,
@@ -143,7 +143,7 @@ export function NightActionBar({
                       Last night: {roomState.players.find((p) => p.id === doctorStatus.lastSavedId)?.name}
                     </span>
                   )}
-                  <span>• Self-save: {doctorStatus?.canSelfSave ? 'Available' : 'Used'}</span>
+                  <span>• Self-save: {doctorStatus?.canSelfSave ? 'Available' : doctorStatus?.selfSaveRule === 'never' ? 'Not allowed' : 'Used'}</span>
                 </span>
               </div>
             </div>

@@ -1,14 +1,13 @@
 import { useState } from 'react'
+import { copyText } from '../../lib/api'
 import {
   Copy,
   Check,
   Play,
   Settings,
-  Share2,
   Clock,
   Moon,
   Shield,
-  Video,
   LogOut,
   Sparkles,
 } from 'lucide-react'
@@ -20,8 +19,11 @@ export function LobbyControls({
   onUpdateSettings,
   onStartGame,
   onLeaveRoom,
+  onKickPlayer,
 }) {
   const [copied, setCopied] = useState(false)
+  const [startError, setStartError] = useState('')
+  const [starting, setStarting] = useState(false)
   const [showSettingsModal, setShowSettingsModal] = useState(false)
 
   if (!roomState) return null
@@ -35,15 +37,39 @@ export function LobbyControls({
   const canStart =
     isHost &&
     players.length >= minPlayers &&
-    players.every((p) => p.isReady || p.isHost)
+    players.every((p) => p.isReady || p.isHost) &&
+    !players.some((p) => p.isDisconnected) &&
+    !starting
 
   const readyCount = players.filter((p) => p.isReady || p.isHost).length
 
-  const handleCopyLink = () => {
+  const handleCopyLink = async () => {
     const url = `${window.location.origin}${window.location.pathname}?game=mafia&room=${roomState.code}`
-    navigator.clipboard.writeText(url)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'Join my Mafia game', text: `Room code ${roomState.code}`, url })
+        return
+      } catch {
+        // cancelled: fall back to copy
+      }
+    }
+    if (await copyText(url)) {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    }
+  }
+
+  const handleStart = async () => {
+    if (!canStart) return
+    setStartError('')
+    setStarting(true)
+    try {
+      await onStartGame()
+    } catch (err) {
+      setStartError(err.message)
+    } finally {
+      setStarting(false)
+    }
   }
 
   return (
@@ -111,7 +137,7 @@ export function LobbyControls({
 
           {isHost && (
             <button
-              onClick={onStartGame}
+              onClick={handleStart}
               disabled={!canStart}
               className={`px-5 py-2 rounded-xl font-bold text-sm flex items-center gap-2 transition-all ${
                 canStart
@@ -134,6 +160,27 @@ export function LobbyControls({
         </div>
       </div>
 
+      {startError && (
+        <div className="px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-400">⚠️ {startError}</div>
+      )}
+
+      {isHost && onKickPlayer && players.length > 1 && (
+        <div className="flex flex-wrap gap-2 text-xs">
+          <span className="text-stone-400 font-semibold self-center">Remove:</span>
+          {players
+            .filter((p) => p.id !== localPlayerId)
+            .map((p) => (
+              <button
+                key={p.id}
+                onClick={() => window.confirm(`Remove ${p.name} from the room?`) && onKickPlayer(p.id)}
+                className="px-2.5 py-1 rounded-lg border border-stone-200 dark:border-stone-700 text-stone-500 hover:text-red-500 hover:border-red-400"
+              >
+                {p.name} ✕
+              </button>
+            ))}
+        </div>
+      )}
+
       {/* Minimum players notice */}
       {players.length < minPlayers && (
         <div className="text-center text-xs text-stone-500 dark:text-stone-400">
@@ -143,7 +190,7 @@ export function LobbyControls({
               onClick={() => onUpdateSettings({ allowDevMode: true })}
               className="text-purple-500 underline cursor-pointer hover:text-purple-400 ml-1"
             >
-              (Click here to enable 3-player Dev Mode for quick testing)
+              (Only 3–4 of you? Tap to allow small-group games)
             </span>
           )}
         </div>
@@ -166,7 +213,7 @@ export function LobbyControls({
             </button>
           ) : (
             <button
-              onClick={onStartGame}
+              onClick={handleStart}
               disabled={!canStart}
               className={`w-full py-4 px-6 rounded-2xl font-black text-lg shadow-2xl transition-all flex items-center justify-center gap-2 ${
                 canStart
@@ -280,7 +327,7 @@ export function LobbyControls({
                   <Moon className="w-4 h-4 text-indigo-500" /> Night Action Time
                 </label>
                 <div className="grid grid-cols-3 gap-2">
-                  {[25, 30, 40].map((t) => (
+                  {[20, 30, 45].map((t) => (
                     <button
                       key={t}
                       onClick={() => onUpdateSettings({ nightTimer: t })}
@@ -349,7 +396,7 @@ export function LobbyControls({
               <div className="flex items-center justify-between py-1 border-t border-stone-200 dark:border-stone-800 pt-3">
                 <div className="flex flex-col">
                   <span className="font-semibold text-stone-800 dark:text-stone-200 text-xs flex items-center gap-1">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-500" /> Dev Mode (Allow 3 Players)
+                    <Sparkles className="w-3.5 h-3.5 text-amber-500" /> Small Group (3–4 players)
                   </span>
                   <span className="text-[10px] text-stone-400">
                     Allows testing full 9 phases with 3 players

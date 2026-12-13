@@ -41,7 +41,7 @@ export class ErrorBoundary extends React.Component {
               className="py-2.5 px-5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-sm flex items-center gap-2 shadow-lg shadow-purple-900/30 transition-all cursor-pointer"
             >
               <RefreshCw className="w-4 h-4" />
-              <span>Reload Mafia</span>
+              <span>Reload {this.props.label || 'game'}</span>
             </button>
           </div>
         </div>

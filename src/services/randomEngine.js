@@ -88,7 +88,7 @@ export function selectFairImposters(players, numImposters = 1, recentImposterHis
   // Eligible non-recent candidates
   const nonRecent = names.filter((n) => !lastRoundImposters.has(n))
 
-  let chosenImposters = []
+  let chosenImposters
 
   if (nonRecent.length >= needed) {
     // We have enough players who weren't imposters last round!

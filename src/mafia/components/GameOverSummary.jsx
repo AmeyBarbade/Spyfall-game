@@ -1,4 +1,4 @@
-import { Trophy, RotateCcw, Skull, Shield, Heart, Award } from 'lucide-react'
+import { Trophy, RotateCcw, Skull, Shield, Award } from 'lucide-react'
 
 export function GameOverSummary({
   roomState,

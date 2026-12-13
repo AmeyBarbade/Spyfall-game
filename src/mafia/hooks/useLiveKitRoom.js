@@ -1,105 +1,132 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { Room, RoomEvent, VideoPresets } from 'livekit-client'
+import { Room, RoomEvent, VideoPresets, Track } from 'livekit-client'
 
-export function useLiveKitRoom(livekitAuth, localPlayerId) {
+// Same list as the server: no talking during role reveal and the night.
+const MIC_BLOCKED_PHASES = new Set(['ROLE_REVEAL', 'NIGHT', 'DAWN_COOLDOWN', 'MORNING_REVEAL'])
+
+export function micAllowedIn(phase, isAlive) {
+  if (!phase || phase === 'LOBBY' || phase === 'GAME_OVER') return true
+  return Boolean(isAlive) && !MIC_BLOCKED_PHASES.has(phase)
+}
+
+/**
+ * LiveKit media for Mafia. `game` = { phase, isAlive } so the mic follows the game rules on this phone too
+ * (the server also enforces them with publish permissions).
+ */
+export function useLiveKitRoom(livekitAuth, localPlayerId, game = {}) {
   const [isLiveKitActive, setIsLiveKitActive] = useState(false)
   const [activeSpeakers, setActiveSpeakers] = useState([])
   const [simulatedSpeakers, setSimulatedSpeakers] = useState(new Set())
-  const [isMicMuted, setIsMicMuted] = useState(false)
+  const [isMicMuted, setIsMicMuted] = useState(false) // what the player chose
   const [isCamMuted, setIsCamMuted] = useState(false)
   const [participantsMap, setParticipantsMap] = useState({})
+  const [audioBlocked, setAudioBlocked] = useState(false)
   const [error, setError] = useState(null)
 
   const roomRef = useRef(null)
+  const tokenRef = useRef(null)
   const mediaRequestedRef = useRef(null)
+  const wantMicRef = useRef(true)
+  const micAllowedRef = useRef(true)
+  const audioElementsRef = useRef(new Map())
   const isMock = !livekitAuth?.livekitEnabled || !livekitAuth?.token
 
+  // A reconnect to the game server hands us a fresh token object; only reconnect video when the
+  // room or identity actually changed (before, every socket reconnect tore down the video call).
   useEffect(() => {
-    if (isMock) {
-      console.log('[useLiveKitRoom] Running in Mock Video Mode.')
-      setIsLiveKitActive(false)
-      return
-    }
+    tokenRef.current = livekitAuth
+  }, [livekitAuth])
+  const connectionKey = isMock ? null : `${livekitAuth.url}|${livekitAuth.roomName}|${localPlayerId}`
 
-    console.log('[useLiveKitRoom] Connecting to LiveKit Room:', livekitAuth.roomName)
+  const micAllowed = micAllowedIn(game.phase, game.isAlive)
+
+  const refreshParticipants = useCallback(() => {
+    const room = roomRef.current
+    if (!room) return
+    const map = {}
+    if (room.localParticipant) map[room.localParticipant.identity] = room.localParticipant
+    for (const p of room.remoteParticipants.values()) map[p.identity] = p
+    setParticipantsMap(map)
+  }, [])
+
+  const applyMic = useCallback(async () => {
+    const local = roomRef.current?.localParticipant
+    if (!local) return
+    const shouldBeOn = wantMicRef.current && micAllowedRef.current
+    try {
+      if (local.isMicrophoneEnabled !== shouldBeOn) await local.setMicrophoneEnabled(shouldBeOn)
+    } catch (err) {
+      // Permission not granted yet / revoked by the server for this phase: try again next phase.
+      console.warn('[LiveKit] mic:', err.message)
+    }
+    refreshParticipants()
+  }, [refreshParticipants])
+
+  useEffect(() => {
+    micAllowedRef.current = micAllowed
+    applyMic()
+  }, [micAllowed, applyMic])
+
+  useEffect(() => {
+    if (!connectionKey) {
+      setIsLiveKitActive(false)
+      return undefined
+    }
+    const auth = tokenRef.current
+    const audioEls = audioElementsRef.current
     const room = new Room({
       adaptiveStream: true,
       dynacast: true,
-      audioCaptureDefaults: {
-        autoGainControl: true,
-        echoCancellation: true,
-        noiseSuppression: true,
-      },
-      videoCaptureDefaults: {
-        resolution: VideoPresets.h360.resolution,
-      },
+      audioCaptureDefaults: { autoGainControl: true, echoCancellation: true, noiseSuppression: true },
+      videoCaptureDefaults: { resolution: VideoPresets.h360.resolution },
     })
-
     roomRef.current = room
 
-    function updateParticipants() {
-      if (!room) return
-      const map = {}
-      if (room.localParticipant) {
-        map[room.localParticipant.identity] = room.localParticipant
-      }
-      for (const p of room.remoteParticipants.values()) {
-        map[p.identity] = p
-      }
-      setParticipantsMap({ ...map })
-    }
-
     room.on(RoomEvent.Connected, () => {
-      console.log('[LiveKit] Successfully connected to room')
       setIsLiveKitActive(true)
-      updateParticipants()
+      refreshParticipants()
     })
-
-    room.on(RoomEvent.Disconnected, () => {
-      console.log('[LiveKit] Disconnected from room')
-      setIsLiveKitActive(false)
-    })
-
-    room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
-      setActiveSpeakers(speakers.map((s) => s.identity))
-    })
-
-    room.on(RoomEvent.ParticipantConnected, updateParticipants)
-    room.on(RoomEvent.ParticipantDisconnected, updateParticipants)
-    room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
-      if (track.kind === 'audio') {
-        const audioEl = track.attach()
-        audioEl.style.display = 'none'
+    room.on(RoomEvent.Disconnected, () => setIsLiveKitActive(false))
+    room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => setActiveSpeakers(speakers.map((s) => s.identity)))
+    room.on(RoomEvent.ParticipantConnected, refreshParticipants)
+    room.on(RoomEvent.ParticipantDisconnected, refreshParticipants)
+    room.on(RoomEvent.TrackSubscribed, (track) => {
+      if (track.kind === Track.Kind.Audio) {
+        // Bug fix: audio elements were created but never put on the page, which some phones won't play.
+        const el = track.attach()
+        el.style.display = 'none'
+        document.body.appendChild(el)
+        audioEls.set(track.sid, el)
       }
-      updateParticipants()
+      refreshParticipants()
     })
-    room.on(RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
-      if (track.kind === 'audio') {
-        track.detach()
+    room.on(RoomEvent.TrackUnsubscribed, (track) => {
+      if (track.kind === Track.Kind.Audio) {
+        track.detach().forEach((el) => el.remove())
+        audioEls.delete(track.sid)
       }
-      updateParticipants()
+      refreshParticipants()
     })
-    room.on(RoomEvent.LocalTrackPublished, updateParticipants)
-    room.on(RoomEvent.LocalTrackUnpublished, updateParticipants)
-    room.on(RoomEvent.TrackMuted, updateParticipants)
-    room.on(RoomEvent.TrackUnmuted, updateParticipants)
+    room.on(RoomEvent.LocalTrackPublished, refreshParticipants)
+    room.on(RoomEvent.LocalTrackUnpublished, refreshParticipants)
+    room.on(RoomEvent.TrackMuted, refreshParticipants)
+    room.on(RoomEvent.TrackUnmuted, refreshParticipants)
+    room.on(RoomEvent.AudioPlaybackStatusChanged, () => setAudioBlocked(!room.canPlaybackAudio))
+    // When the server gives the mic back in the morning, republish it if the player wants it on.
+    room.on(RoomEvent.ParticipantPermissionsChanged, () => applyMic())
 
     room
-      .connect(livekitAuth.url, livekitAuth.token)
+      .connect(auth.url, auth.token)
       .then(async () => {
-        console.log('[LiveKit] Connected to SFU.')
-        updateParticipants()
-
-        // If media was requested before connect completed
+        refreshParticipants()
+        setAudioBlocked(!room.canPlaybackAudio)
         if (mediaRequestedRef.current) {
-          const { mic, cam } = mediaRequestedRef.current
           try {
-            if (cam) await room.localParticipant.setCameraEnabled(true)
-            if (mic) await room.localParticipant.setMicrophoneEnabled(true)
-            updateParticipants()
+            if (mediaRequestedRef.current.cam) await room.localParticipant.setCameraEnabled(true)
           } catch (e) {
-            console.warn('[LiveKit] Auto-enable media warning:', e)
+            console.warn('[LiveKit] camera:', e.message)
           }
+          await applyMic()
         }
       })
       .catch((err) => {
@@ -109,158 +136,89 @@ export function useLiveKitRoom(livekitAuth, localPlayerId) {
 
     return () => {
       room.disconnect()
+      audioEls.forEach((el) => el.remove())
+      audioEls.clear()
       roomRef.current = null
     }
-  }, [livekitAuth, isMock])
+  }, [connectionKey, refreshParticipants, applyMic])
 
-  // Explicitly enable camera & mic when entering table (or toggled)
-  const enableLocalMedia = useCallback(async ({ mic = true, cam = true } = {}) => {
-    mediaRequestedRef.current = { mic, cam }
-    const local = roomRef.current?.localParticipant
-    if (!local) {
-      console.log('[LiveKit] Room not connected yet. Saved media request for onConnect.')
-      return
-    }
+  // Autoplay was blocked (common on iPhone): the next tap anywhere turns sound on.
+  useEffect(() => {
+    if (!audioBlocked) return undefined
+    const unlock = () => roomRef.current?.startAudio().catch(() => {})
+    document.addEventListener('pointerdown', unlock, { once: true })
+    return () => document.removeEventListener('pointerdown', unlock)
+  }, [audioBlocked])
 
-    try {
-      console.log('[LiveKit] Enabling local media: mic =', mic, 'cam =', cam)
-      if (cam) {
-        await local.setCameraEnabled(true)
-        setIsCamMuted(false)
+  const enableLocalMedia = useCallback(
+    async ({ mic = true, cam = true } = {}) => {
+      mediaRequestedRef.current = { mic, cam }
+      wantMicRef.current = mic
+      // Bug fix: the buttons used to show "on" even when the player turned mic/cam off in the green room.
+      setIsMicMuted(!mic)
+      setIsCamMuted(!cam)
+      const local = roomRef.current?.localParticipant
+      if (!local) return
+      try {
+        await local.setCameraEnabled(cam)
+      } catch (err) {
+        console.warn('[LiveKit] camera:', err.message)
       }
-      if (mic) {
-        await local.setMicrophoneEnabled(true)
-        setIsMicMuted(false)
-      }
-      if (roomRef.current) {
-        const map = {}
-        if (roomRef.current.localParticipant) {
-          map[roomRef.current.localParticipant.identity] = roomRef.current.localParticipant
-        }
-        for (const p of roomRef.current.remoteParticipants.values()) {
-          map[p.identity] = p
-        }
-        setParticipantsMap({ ...map })
-      }
-    } catch (err) {
-      console.warn('[LiveKit] Error enabling camera/mic:', err.message)
-    }
-  }, [])
+      await applyMic()
+    },
+    [applyMic]
+  )
 
-  // Explicit user-gesture audio unlock for mobile autoplay
   const unlockAudio = useCallback(async () => {
-    if (roomRef.current) {
-      try {
-        await roomRef.current.startAudio()
-        console.log('[LiveKit] Audio context started successfully')
-      } catch (err) {
-        console.warn('[LiveKit] Audio unlock warning:', err)
-      }
+    try {
+      await roomRef.current?.startAudio()
+    } catch (err) {
+      console.warn('[LiveKit] audio unlock:', err)
     }
   }, [])
 
-  // Toggle local mic
   const toggleMic = useCallback(async () => {
-    if (isMock) {
-      setIsMicMuted((prev) => !prev)
-      return
-    }
+    const next = !wantMicRef.current
+    wantMicRef.current = next
+    setIsMicMuted(!next)
+    if (!isMock) await applyMic()
+  }, [isMock, applyMic])
 
-    const local = roomRef.current?.localParticipant
-    if (local) {
-      const nextMuted = !isMicMuted
-      setIsMicMuted(nextMuted) // Instant UI feedback
-
-      try {
-        if (local.audioTrackPublications) {
-          const pubs = typeof local.audioTrackPublications.values === 'function'
-            ? Array.from(local.audioTrackPublications.values())
-            : Object.values(local.audioTrackPublications)
-          for (const pub of pubs) {
-            if (pub?.track) {
-              if (nextMuted) {
-                pub.track.mute()
-              } else {
-                pub.track.unmute()
-              }
-            }
-          }
-        }
-        await local.setMicrophoneEnabled(!nextMuted)
-      } catch (err) {
-        console.warn('[LiveKit] toggleMic warning:', err)
-      }
-    } else {
-      setIsMicMuted((prev) => !prev)
-    }
-  }, [isMock, isMicMuted])
-
-  // Toggle local cam
   const toggleCam = useCallback(async () => {
-    if (isMock) {
-      setIsCamMuted((prev) => !prev)
-      return
-    }
-
+    const nextMuted = !isCamMuted
+    setIsCamMuted(nextMuted)
     const local = roomRef.current?.localParticipant
-    if (local) {
-      const nextMuted = !isCamMuted
-      setIsCamMuted(nextMuted) // Instant UI feedback
-
-      try {
-        if (local.videoTrackPublications) {
-          const pubs = typeof local.videoTrackPublications.values === 'function'
-            ? Array.from(local.videoTrackPublications.values())
-            : Object.values(local.videoTrackPublications)
-          for (const pub of pubs) {
-            if (pub?.track) {
-              if (nextMuted) {
-                pub.track.mute()
-              } else {
-                pub.track.unmute()
-              }
-            }
-          }
-        }
-        await local.setCameraEnabled(!nextMuted)
-      } catch (err) {
-        console.warn('[LiveKit] toggleCam warning:', err)
-      }
-    } else {
-      setIsCamMuted((prev) => !prev)
+    if (isMock || !local) return
+    try {
+      await local.setCameraEnabled(!nextMuted)
+    } catch (err) {
+      console.warn('[LiveKit] toggleCam:', err.message)
     }
-  }, [isMock, isCamMuted])
+    refreshParticipants()
+  }, [isMock, isCamMuted, refreshParticipants])
 
-  // Mock Mode: toggle simulated speaking for testing active speaker ring
   const toggleSimulateSpeaking = useCallback((id) => {
     setSimulatedSpeakers((prev) => {
       const copy = new Set(prev)
-      if (copy.has(id)) {
-        copy.delete(id)
-      } else {
-        copy.add(id)
-      }
+      if (copy.has(id)) copy.delete(id)
+      else copy.add(id)
       return copy
     })
   }, [])
 
   const isSpeaking = useCallback(
-    (id) => {
-      if (isMock) {
-        return simulatedSpeakers.has(id)
-      }
-      return activeSpeakers.includes(id)
-    },
+    (id) => (isMock ? simulatedSpeakers.has(id) : activeSpeakers.includes(id)),
     [isMock, simulatedSpeakers, activeSpeakers]
   )
 
   return {
     isMock,
     isLiveKitActive,
-    room: roomRef.current,
     participantsMap,
     isMicMuted,
     isCamMuted,
+    micAllowed,
+    audioBlocked,
     isSpeaking,
     toggleMic,
     toggleCam,

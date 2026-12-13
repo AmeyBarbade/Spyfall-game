@@ -7,7 +7,6 @@ import {
   Eye,
   CheckCircle2,
   Clock,
-  Sparkles,
   Award,
 } from 'lucide-react'
 

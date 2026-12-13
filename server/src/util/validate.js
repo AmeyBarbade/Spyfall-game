@@ -5,7 +5,7 @@ export const isPlainObject = (v) => v !== null && typeof v === 'object' && !Arra
 
 // Control characters, zero-width characters and bidi overrides that can be used to spoof names.
 // eslint-disable-next-line no-control-regex
-const INVISIBLE = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁤﻿]/g
+const INVISIBLE = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g
 
 export function cleanText(value, { max = 60, min = 1 } = {}) {
   if (typeof value !== 'string') return null

@@ -1,6 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
 import {
-  Mic,
   MicOff,
   VideoOff,
   Crown,
@@ -11,8 +10,7 @@ import {
   Eye,
   WifiOff,
   Clock,
-  Sparkles,
-} from 'lucide-react'
+  } from 'lucide-react'
 
 export function PlayerTile({
   player,
@@ -49,12 +47,10 @@ export function PlayerTile({
             ? Array.from(livekitParticipant.videoTrackPublications.values())
             : Object.values(livekitParticipant.videoTrackPublications)
 
-        for (const pub of publications) {
-          if (pub?.track) {
-            trackToAttach = pub.track
-            break
-          }
-        }
+        // Prefer the camera, and skip muted tracks (they showed a frozen last frame instead of the avatar).
+        const live = publications.filter((pub) => pub?.track && !pub.isMuted)
+        const camera = live.find((pub) => pub.source === 'camera') || live[0]
+        trackToAttach = camera ? camera.track : null
       }
 
       if (trackToAttach && videoRef.current) {
@@ -140,7 +136,7 @@ export function PlayerTile({
   // Doctor targeting logic
   const isLocalDoctor = localRole === 'DOCTOR'
   const isDoctorCooldown =
-    isLocalDoctor && doctorStatus?.lastSavedId === player.id
+    isLocalDoctor && !doctorStatus?.consecutiveAllowed && doctorStatus?.lastSavedId === player.id
   const isDoctorSelfSaveBlocked =
     isLocalDoctor && isSelf && !doctorStatus?.canSelfSave
 
@@ -222,7 +218,7 @@ export function PlayerTile({
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isSelf}
+          muted
           className={`w-full h-full object-cover ${isSelf ? 'transform scale-x-[-1]' : ''} ${
             !hasVideoTrack || !isAlive ? 'hidden' : 'block'
           }`}

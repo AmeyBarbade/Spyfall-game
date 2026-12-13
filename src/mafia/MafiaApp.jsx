@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { useGameSocket } from './hooks/useGameSocket'
 import { useLiveKitRoom } from './hooks/useLiveKitRoom'
 import { GreenRoom } from './components/GreenRoom'
@@ -10,14 +10,16 @@ import { NightActionBar } from './components/NightActionBar'
 import { GameOverSummary } from './components/GameOverSummary'
 import { DemoBanner } from './components/DemoBanner'
 import { MediaControls } from './components/MediaControls'
-import { Users, Plus, LogIn, ArrowRight, ShieldCheck, AlertCircle } from 'lucide-react'
+import { Plus, ArrowRight, AlertCircle } from 'lucide-react'
+import { usePass } from '../lib/pass'
+import { PassBadge } from '../components/PassProvider'
 
-export function MafiaApp() {
+export function MafiaApp({ onSessionChange }) {
   const {
-    isConnected,
-    roomState,
+    roomState: serverState,
+    clockOffset,
+    kickPlayer,
     playerId,
-    roomCode,
     livekitAuth,
     error,
     setError,
@@ -34,6 +36,23 @@ export function MafiaApp() {
     castVote,
     playAgain,
   } = useGameSocket()
+  const { requirePass, passRejected } = usePass()
+
+  // Phase deadlines are in server time; convert them to this phone's clock (phones are often seconds off).
+  const roomState = useMemo(() => {
+    if (!serverState) return null
+    const toLocal = (t) => (t ? t - clockOffset : t)
+    return {
+      ...serverState,
+      phaseEndsAt: toLocal(serverState.phaseEndsAt),
+      nightWarningAt: toLocal(serverState.nightWarningAt),
+      nightWarningEndsAt: toLocal(serverState.nightWarningAt),
+    }
+  }, [serverState, clockOffset])
+
+  useEffect(() => {
+    onSessionChange?.(Boolean(roomState))
+  }, [roomState, onSessionChange])
 
   const {
     isMock,
@@ -46,7 +65,10 @@ export function MafiaApp() {
     unlockAudio,
     enableLocalMedia,
     toggleSimulateSpeaking,
-  } = useLiveKitRoom(livekitAuth, playerId)
+  } = useLiveKitRoom(livekitAuth, playerId, {
+    phase: serverState?.phase,
+    isAlive: serverState?.players?.find((p) => p.id === playerId)?.isAlive ?? true,
+  })
 
   // Local UI state
   const [playerNameInput, setPlayerNameInput] = useState(() => localStorage.getItem('mafia_player_name') || '')
@@ -87,11 +109,17 @@ export function MafiaApp() {
     }
   }, [])
 
-  // Reset target selection across phases
+  // Reset target selection across phases; restore it from the server after a reconnect.
   useEffect(() => {
-    setSelectedTargetId(null)
-    setSelectedVoteId(null)
-  }, [roomState?.phase, roomState?.roundNumber])
+    setSelectedTargetId(serverState?.myNightAction || null)
+    setSelectedVoteId(serverState?.voteState?.myVote || null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverState?.phaseId])
+
+  // Kicked, room closed or left: the next room starts at the green room again.
+  useEffect(() => {
+    if (!serverState) setHasPassedGreenRoom(false)
+  }, [serverState])
 
   // Save player name
   const handleSaveName = (name) => {
@@ -105,13 +133,16 @@ export function MafiaApp() {
       return
     }
     handleSaveName(playerNameInput.trim())
+    const settings = { mafiaCount: customMafiaCount, doctorCount: customDoctorCount }
+    const passToken = await requirePass('Host a Mafia video room')
+    if (passToken === false) return
     try {
-      await createRoom(playerNameInput.trim(), {
-        mafiaCount: customMafiaCount,
-        doctorCount: customDoctorCount,
-      })
+      await createRoom(playerNameInput.trim(), settings, passToken || undefined)
     } catch (err) {
-      console.error(err)
+      if (err.code === 'PASS_REQUIRED') {
+        const renewed = await passRejected('Your Party Pass has expired.')
+        if (renewed) await createRoom(playerNameInput.trim(), settings, renewed).catch(() => {})
+      }
     }
   }
 
@@ -127,8 +158,8 @@ export function MafiaApp() {
     handleSaveName(playerNameInput.trim())
     try {
       await joinRoom(joinCodeInput.trim().toUpperCase(), playerNameInput.trim())
-    } catch (err) {
-      console.error(err)
+    } catch {
+      // error banner already shown
     }
   }
 
@@ -208,8 +239,11 @@ export function MafiaApp() {
               MAFIA VIDEO
             </h1>
             <p className="text-xs uppercase tracking-widest text-stone-400 font-bold mt-1">
-              Automated Moderator • LiveKit WebRTC
+              Automated Moderator • Live Video
             </p>
+            <div className="mt-3">
+              <PassBadge />
+            </div>
           </div>
 
           {/* Form Card */}
@@ -318,9 +352,9 @@ export function MafiaApp() {
             <div className="flex gap-2">
               <input
                 type="text"
-                maxLength={4}
+                maxLength={5}
                 value={joinCodeInput}
-                onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
                 placeholder="ROOM CODE"
                 className="w-36 text-center font-mono font-black uppercase tracking-widest px-3 py-3 rounded-xl bg-stone-50 dark:bg-stone-900 border border-stone-200 dark:border-stone-700 text-stone-900 dark:text-white text-base focus:outline-none focus:ring-2 focus:ring-purple-500"
               />
@@ -376,7 +410,17 @@ export function MafiaApp() {
               localPlayerId={playerId}
               onToggleReady={toggleReady}
               onUpdateSettings={updateSettings}
-              onStartGame={startGame}
+              onStartGame={async () => {
+                try {
+                  return await startGame()
+                } catch (err) {
+                  if (err.code !== 'PASS_REQUIRED') throw err
+                  const token = await passRejected('Your Party Pass has expired. Renew it to start another game.')
+                  if (!token) throw new Error('A Party Pass is needed to start the game.', { cause: err })
+                  return startGame(token)
+                }
+              }}
+              onKickPlayer={kickPlayer}
               onLeaveRoom={() => {
                 leaveRoom()
                 setHasPassedGreenRoom(false)

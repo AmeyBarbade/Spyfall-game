@@ -53,7 +53,7 @@ function cleanWord(value) {
 
 /** Header row = category names, the cells below each header = that category's words. */
 export function categoriesFromCsv(text) {
-  const rows = parseCsv(text.replace(/^﻿/, ''))
+  const rows = parseCsv(text.replace(/^\uFEFF/, ''))
   if (rows.length < 2) return {}
   const headers = rows[0].map(cleanWord)
   const categories = {}

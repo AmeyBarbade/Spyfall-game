@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Target, Shield, Eye, Users, VolumeX } from 'lucide-react'
+import { Target, Shield, Eye, VolumeX } from 'lucide-react'
 
 export function RoleRevealModal({ role, partnerPlayer, phaseEndsAt }) {
   const [secondsLeft, setSecondsLeft] = useState(6)

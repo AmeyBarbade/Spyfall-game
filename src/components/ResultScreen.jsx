@@ -21,7 +21,6 @@ export default function ResultScreen({
 
   const isFullVictory = totalImposters > 0 && caughtCount === totalImposters
   const isPartialVictory = caughtCount > 0 && caughtCount < totalImposters
-  const isImpostersWin = caughtCount === 0
 
   return (
     <div className="flex flex-col items-center justify-center min-h-dvh px-5 py-8 relative overflow-hidden">
