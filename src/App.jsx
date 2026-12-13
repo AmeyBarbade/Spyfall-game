@@ -100,7 +100,8 @@ export default function App({ onSessionChange }) {
 
   // If the room ends or our seat is gone, go back to the dashboard with the reason.
   useEffect(() => {
-    if (screen === 'online' && !online.restoring && !room && online.connected) {
+    // (A successful join saves the session before the first room update arrives, so it doesn't bounce.)
+    if (screen === 'online' && !online.restoring && !room && online.connected && !hasSavedImposterSession()) {
       setScreen('dashboard')
       setIsOnlineMode(false)
     }
