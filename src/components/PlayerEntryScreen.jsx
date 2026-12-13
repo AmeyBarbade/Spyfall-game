@@ -7,7 +7,6 @@ export default function PlayerEntryScreen({
   initialNames = [],
   isEditing = false,
   isOnline = false,
-  roomCode = '',
 }) {
   const [names, setNames] = useState(() => {
     if (isOnline) {
@@ -62,9 +61,11 @@ export default function PlayerEntryScreen({
   }
 
   // In online mode: only Player 1 (You) needs to be filled!
+  const lowered = names.map((n) => n.trim().toLowerCase())
+  const hasDuplicates = !isOnline && lowered.some((n, i) => n && lowered.indexOf(n) !== i)
   const allFilled = isOnline
     ? names[0]?.trim().length > 0
-    : names.length >= 3 && names.every((n) => n.trim().length > 0)
+    : names.length >= 3 && names.every((n) => n.trim().length > 0) && !hasDuplicates
 
   const handleNext = () => {
     if (allFilled) {
@@ -104,7 +105,7 @@ export default function PlayerEntryScreen({
           <p className="text-text-secondary text-sm">
             {isOnline ? (
               <span>
-                Room: <strong className="text-purple-400 font-mono tracking-wider">{roomCode}</strong> • {totalPlayers} total players
+                {totalPlayers} total players • room code is created when you open the lobby
               </span>
             ) : (
               <>
@@ -126,7 +127,7 @@ export default function PlayerEntryScreen({
             <div>
               <p className="font-bold text-purple-100">You are the Room Host</p>
               <p className="text-text-muted text-[11px] mt-0.5">
-                Enter your name below. The remaining {totalPlayers - 1} players will join this room from their own devices using code <strong className="text-white font-mono">{roomCode}</strong>.
+                Enter your name below. The remaining {totalPlayers - 1} players will join this room from their own devices using the room code you’ll get in the lobby.
               </p>
             </div>
           </div>
@@ -152,6 +153,7 @@ export default function PlayerEntryScreen({
                 </label>
                 <input
                   ref={(el) => (inputRefs.current[i] = el)}
+                  maxLength={16}
                   type="text"
                   value={name}
                   onChange={(e) => updateName(i, e.target.value)}
@@ -237,6 +239,8 @@ export default function PlayerEntryScreen({
               : isEditing
               ? 'Save & Return to Categories ✓'
               : 'Continue →'
+            : hasDuplicates
+            ? 'Two players have the same name'
             : isOnline
             ? 'Enter your name to continue'
             : names.length < 3

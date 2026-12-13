@@ -4,9 +4,18 @@ export default function JoinScreen({
   roomCode = '',
   onJoin,
   onBack,
+  error: serverError = '',
+  busy = false,
 }) {
-  const [name, setName] = useState('')
-  const [error, setError] = useState('')
+  const [name, setName] = useState(() => {
+    try {
+      return localStorage.getItem('imposter_last_name') || ''
+    } catch {
+      return ''
+    }
+  })
+  const [localError, setError] = useState('')
+  const error = localError || serverError
   const inputRef = useRef(null)
 
   useEffect(() => {
@@ -21,7 +30,12 @@ export default function JoinScreen({
       return
     }
     setError('')
-    onJoin(roomCode.trim().toUpperCase(), trimmed)
+    try {
+      localStorage.setItem('imposter_last_name', trimmed)
+    } catch {
+      // ignore
+    }
+    if (!busy) onJoin(roomCode.trim().toUpperCase(), trimmed)
   }
 
   return (
@@ -77,6 +91,7 @@ export default function JoinScreen({
                   }}
                   onKeyDown={(e) => e.key === 'Enter' && handleSubmit(e)}
                   placeholder="Enter your name..."
+                  maxLength={16}
                   className="w-full bg-transparent border-none outline-none text-text-primary text-base font-semibold placeholder:text-text-muted/50"
                   autoComplete="name"
                 />
@@ -105,14 +120,14 @@ export default function JoinScreen({
         <div className="pt-6 pb-4">
           <button
             onClick={handleSubmit}
-            disabled={!name.trim()}
+            disabled={!name.trim() || busy}
             className={`w-full py-4 text-lg tracking-wide rounded-xl font-bold transition-all duration-200 ${
               name.trim()
                 ? 'btn-success animate-pulse-glow shadow-lg shadow-emerald-950/50 hover:brightness-110 active:scale-[0.98]'
                 : 'bg-bg-card text-text-muted border border-border cursor-not-allowed'
             }`}
           >
-            {name.trim() ? 'Join Lobby 🚀' : 'Enter your name to join'}
+            {busy ? 'Joining…' : name.trim() ? 'Join Lobby 🚀' : 'Enter your name to join'}
           </button>
         </div>
       </div>

@@ -1,35 +1,15 @@
 import { useState } from 'react'
 
-export default function SetupScreen({ onNext, onBack, isOnline = false, initialCode = '' }) {
+export default function SetupScreen({ onNext, onBack, isOnline = false }) {
   const [gameName, setGameName] = useState('')
   const [totalPlayers, setTotalPlayers] = useState(4)
   const [numImposters, setNumImposters] = useState(1)
-  const [roomCode, setRoomCode] = useState(initialCode || '')
   const [error, setError] = useState('')
-
-  const randomCodes = ['BARBADE', 'SPYWARS', 'PHANTOM', 'MYSTERY', 'SHADOW7', 'CIPHER9', 'INTRUDE']
-
-  const handleGenerateRandomCode = () => {
-    const pick = randomCodes[Math.floor(Math.random() * randomCodes.length)]
-    setRoomCode(pick)
-    setError('')
-  }
 
   const handleNext = () => {
     if (!gameName.trim()) {
       setError('Give your game a name')
       return
-    }
-    if (isOnline) {
-      const cleanCode = roomCode.trim().toUpperCase()
-      if (!cleanCode) {
-        setError('Please enter a room code')
-        return
-      }
-      if (cleanCode.length < 6) {
-        setError('Room code must be at least 6 letters (e.g. BARBADE)')
-        return
-      }
     }
     if (totalPlayers < 3) {
       setError('Minimum 3 players required')
@@ -44,7 +24,7 @@ export default function SetupScreen({ onNext, onBack, isOnline = false, initialC
       return
     }
     setError('')
-    onNext(gameName.trim(), totalPlayers, numImposters, roomCode.trim().toUpperCase(), isOnline)
+    onNext(gameName.trim(), totalPlayers, numImposters, '', isOnline)
   }
 
   return (
@@ -98,44 +78,6 @@ export default function SetupScreen({ onNext, onBack, isOnline = false, initialC
             />
           </div>
 
-          {/* Room Code (Visible for Online Multiplayer) */}
-          {isOnline && (
-            <div className="animate-fade-in">
-              <div className="flex items-center justify-between mb-2">
-                <label className="block text-sm font-medium text-text-secondary tracking-wide">
-                  🔑 Room Code (Min 6 Letters)
-                </label>
-                <button
-                  type="button"
-                  onClick={handleGenerateRandomCode}
-                  className="text-xs text-purple-400 hover:text-purple-300 font-semibold transition-colors"
-                >
-                  🎲 Random Code
-                </button>
-              </div>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={roomCode}
-                  onChange={(e) => {
-                    setRoomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
-                    setError('')
-                  }}
-                  placeholder="e.g. BARBADE"
-                  maxLength={12}
-                  className="input-field font-mono text-base font-bold tracking-widest uppercase pr-10"
-                  autoComplete="off"
-                />
-                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-mono text-text-muted">
-                  {roomCode.length}/12
-                </span>
-              </div>
-              <p className="text-[11px] text-text-muted mt-1.5">
-                Friends will enter this code to join your lobby (min 6 characters, e.g. BARBADE)
-              </p>
-            </div>
-          )}
-
           {/* Total Players */}
           <div>
             <label className="block text-sm font-medium text-text-secondary mb-2 tracking-wide">
@@ -144,7 +86,11 @@ export default function SetupScreen({ onNext, onBack, isOnline = false, initialC
             <div className="flex items-center gap-3">
               <button
                 type="button"
-                onClick={() => setTotalPlayers(Math.max(3, totalPlayers - 1))}
+                onClick={() => {
+                  const next = Math.max(3, totalPlayers - 1)
+                  setTotalPlayers(next)
+                  setNumImposters((n) => Math.min(n, next - 1))
+                }}
                 className="w-11 h-11 rounded-xl bg-bg-card-hover border border-border flex items-center justify-center text-lg font-bold text-text-primary hover:bg-accent-purple/20 hover:border-accent-purple/40 transition-all active:scale-95"
               >
                 −
@@ -152,13 +98,13 @@ export default function SetupScreen({ onNext, onBack, isOnline = false, initialC
               <input
                 type="number"
                 value={totalPlayers}
-                onChange={(e) => setTotalPlayers(Math.max(3, parseInt(e.target.value) || 3))}
+                onChange={(e) => setTotalPlayers(Math.min(20, Math.max(3, parseInt(e.target.value) || 3)))}
                 className="input-field text-center text-xl font-bold flex-1"
                 min={3}
               />
               <button
                 type="button"
-                onClick={() => setTotalPlayers(totalPlayers + 1)}
+                onClick={() => setTotalPlayers(Math.min(20, totalPlayers + 1))}
                 className="w-11 h-11 rounded-xl bg-bg-card-hover border border-border flex items-center justify-center text-lg font-bold text-text-primary hover:bg-accent-purple/20 hover:border-accent-purple/40 transition-all active:scale-95"
               >
                 +
@@ -182,7 +128,7 @@ export default function SetupScreen({ onNext, onBack, isOnline = false, initialC
               <input
                 type="number"
                 value={numImposters}
-                onChange={(e) => setNumImposters(Math.max(1, parseInt(e.target.value) || 1))}
+                onChange={(e) => setNumImposters(Math.min(totalPlayers - 1, Math.max(1, parseInt(e.target.value) || 1)))}
                 className="input-field text-center text-xl font-bold flex-1"
                 min={1}
                 max={totalPlayers - 1}

@@ -82,31 +82,24 @@ export default function CategoryScreen({
     setLoading(true)
     setError('')
     try {
-      const response = await fetch(SHEET_CSV_URL)
-      if (!response.ok) throw new Error('Failed to fetch sheet data')
-      const csvText = await response.text()
-
-      const result = Papa.parse(csvText, {
-        header: true,
-        skipEmptyLines: true,
-      })
-
-      if (!result.data || result.data.length === 0) {
-        throw new Error('No data found in the sheet')
+      let catData = null
+      try {
+        const res = await fetch('/api/words')
+        if (res.ok) catData = (await res.json()).categories
+      } catch {
+        // server unreachable: fall back to the sheet directly
       }
-
-      // Row 1 headers = category names, rows below = words
-      const headers = result.meta.fields.filter((h) => h.trim() !== '')
-      const catData = {}
-
-      headers.forEach((header) => {
-        const words = result.data
-          .map((row) => row[header]?.trim())
-          .filter((word) => word && word.length > 0)
-        if (words.length > 0) {
-          catData[header] = words
-        }
-      })
+      if (!catData || Object.keys(catData).length === 0) {
+        const response = await fetch(SHEET_CSV_URL)
+        if (!response.ok) throw new Error('Failed to fetch sheet data')
+        const result = Papa.parse(await response.text(), { header: true, skipEmptyLines: true })
+        const headers = (result.meta.fields || []).filter((h) => h.trim() !== '')
+        catData = {}
+        headers.forEach((header) => {
+          const words = result.data.map((row) => row[header]?.trim()).filter((word) => word && word.length > 0)
+          if (words.length > 0) catData[header] = words
+        })
+      }
 
       if (Object.keys(catData).length === 0) {
         throw new Error('No categories with words found')
@@ -267,7 +260,9 @@ export default function CategoryScreen({
     const pool = selectedCategories.flatMap((cat) => categories[cat] || [])
     if (pool.length === 0) return
     const secretWord = pickUnbiasedWord(pool, usedWords)
-    onStartGame(secretWord, selectedCategories)
+    // Bug fix: online cards used to show the FIRST selected category, not the word's own category.
+    const wordCategory = selectedCategories.find((cat) => (categories[cat] || []).includes(secretWord)) || selectedCategories[0]
+    onStartGame(secretWord, selectedCategories, wordCategory)
   }
 
   const totalWords = selectedCategories.reduce(

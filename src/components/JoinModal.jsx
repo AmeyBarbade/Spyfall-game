@@ -27,8 +27,8 @@ export default function JoinModal({
       setError('Please enter a room code')
       return
     }
-    if (cleanCode.length < 6) {
-      setError('Room code must be at least 6 characters (e.g. BARBADE)')
+    if (!/^[A-Z0-9]{4,6}$/.test(cleanCode)) {
+      setError('Room codes are 4 characters, like K7QM')
       return
     }
     if (!cleanName) {
@@ -75,8 +75,8 @@ export default function JoinModal({
                 setRoomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
                 setError('')
               }}
-              placeholder="e.g. BARBADE"
-              maxLength={12}
+              placeholder="e.g. K7QM"
+              maxLength={6}
               className="input-field text-center font-mono text-lg font-bold tracking-widest uppercase"
               autoFocus={!initialRoomCode}
             />
@@ -95,6 +95,7 @@ export default function JoinModal({
                 setError('')
               }}
               placeholder="Enter your name..."
+              maxLength={16}
               className="input-field text-base"
               autoFocus={!!initialRoomCode}
               autoComplete="name"

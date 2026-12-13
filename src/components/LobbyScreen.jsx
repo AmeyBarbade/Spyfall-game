@@ -1,192 +1,64 @@
-import { useState, useEffect, useRef } from 'react'
-import { subscribeToRoom, publishRoomEvent, publishRoomState } from '../services/roomSync'
-import { selectFairImposters } from '../services/randomEngine'
+import { useState } from 'react'
+import { copyText } from '../lib/api'
 
+/**
+ * Online lobby. The player list and room code now come from the game server
+ * (before, they were synced through a public MQTT broker that dropped joins).
+ */
 export default function LobbyScreen({
-  activeGame,
-  isHost = true,
-  myPlayerName = '',
-  recentImposterHistory = [],
+  room,
+  selectedCategories = [],
   onStartGame,
-  onGameStartedByHost,
+  onChangeCategories,
   onBackToDashboard,
+  startError = '',
+  starting = false,
 }) {
-  const {
-    gameName = 'Imposter Game',
-    roomCode = 'BARBADE',
-    totalPlayers = 4,
-    numImposters = 1,
-    players: initialPlayers = [],
-    selectedCategories = [],
-    secretWord = '',
-  } = activeGame || {}
+  const roomCode = room?.code || ''
+  const gameName = room?.gameName || 'Imposter Game'
+  const numImposters = room?.numImposters || 1
+  const players = room?.players || []
+  const totalPlayers = Math.max(room?.totalPlayers || 3, players.length)
+  const hostName = room?.hostName || 'Host'
+  const isHost = !!room?.me?.isHost
+  const effectiveMyName = room?.me?.name || ''
 
-  const hostName = initialPlayers[0] || 'Host'
-  const effectiveMyName = myPlayerName || hostName
-
-  // Players list in the lobby
-  const [players, setPlayers] = useState([
-    { id: 'host', name: hostName, isHost: true },
-  ])
   const [copied, setCopied] = useState(false)
   const [copiedLink, setCopiedLink] = useState(false)
   const [showExitConfirm, setShowExitConfirm] = useState(false)
 
-  const myIdRef = useRef(`user_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`)
+  const flash = (setter) => {
+    setter(true)
+    setTimeout(() => setter(false), 2000)
+  }
 
-  // Setup real-time MQTT synchronization
-  useEffect(() => {
-    const code = (roomCode || 'BARBADE').toUpperCase()
-
-    const unsubscribe = subscribeToRoom(code, (topic, data) => {
-      if (topic.endsWith('/state')) {
-        if (data && data.players && Array.isArray(data.players)) {
-          setPlayers(data.players)
-        }
-      } else if (topic.endsWith('/events')) {
-        if (data.type === 'PLAYER_JOIN' && data.player?.name) {
-          if (isHost) {
-            setPlayers((prev) => {
-              if (prev.some((p) => p.name.trim().toLowerCase() === data.player.name.trim().toLowerCase())) {
-                return prev
-              }
-              const updated = [
-                ...prev,
-                {
-                  id: data.player.id || Date.now(),
-                  name: data.player.name.trim(),
-                  isHost: false,
-                },
-              ]
-              // Immediately publish the updated state to everyone
-              publishRoomState(code, {
-                gameName,
-                roomCode: code,
-                totalPlayers,
-                numImposters,
-                hostName,
-                players: updated,
-                status: 'WAITING',
-                updatedAt: Date.now(),
-              })
-              return updated
-            })
-          }
-        } else if (data.type === 'GAME_START') {
-          if (!isHost && onGameStartedByHost) {
-            onGameStartedByHost(data)
-          }
-        }
-      }
-    })
-
-    // Initial announce
-    if (!isHost) {
-      // Send join event
-      publishRoomEvent(code, {
-        type: 'PLAYER_JOIN',
-        player: {
-          id: myIdRef.current,
-          name: effectiveMyName,
-        },
-      })
-    } else {
-      // Host publishes initial lobby state
-      publishRoomState(code, {
-        gameName,
-        roomCode: code,
-        totalPlayers,
-        numImposters,
-        hostName,
-        players: [{ id: 'host', name: hostName, isHost: true }],
-        status: 'WAITING',
-        updatedAt: Date.now(),
-      })
-    }
-
-    return () => {
-      unsubscribe()
-    }
-  }, [roomCode, isHost, hostName, effectiveMyName, gameName, totalPlayers, numImposters, onGameStartedByHost])
-
-  // Periodic heartbeat from host so newly arriving players catch the state quickly
-  useEffect(() => {
-    if (!isHost) return
-    const code = (roomCode || 'BARBADE').toUpperCase()
-    const interval = setInterval(() => {
-      publishRoomState(code, {
-        gameName,
-        roomCode: code,
-        totalPlayers,
-        numImposters,
-        hostName,
-        players,
-        status: 'WAITING',
-        updatedAt: Date.now(),
-      })
-    }, 2500)
-    return () => clearInterval(interval)
-  }, [isHost, roomCode, gameName, totalPlayers, numImposters, hostName, players])
-
-  // Copy Room Code
   const handleCopyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(roomCode)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    } catch {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    }
+    if (await copyText(roomCode)) flash(setCopied)
   }
 
-  // Copy Share Link
   const handleCopyLink = async () => {
-    try {
-      const url = `${window.location.origin}${window.location.pathname}?room=${roomCode}`
-      await navigator.clipboard.writeText(url)
-      setCopiedLink(true)
-      setTimeout(() => setCopiedLink(false), 2000)
-    } catch {
-      setCopiedLink(true)
-      setTimeout(() => setCopiedLink(false), 2000)
+    const url = `${window.location.origin}${window.location.pathname}?game=imposter&room=${roomCode}`
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'Join my Imposter game', text: `Room code ${roomCode}`, url })
+        return
+      } catch {
+        // cancelled or unsupported: fall back to copying
+      }
     }
+    if (await copyText(url)) flash(setCopiedLink)
   }
 
-  // Host starts game
   const handleStart = () => {
     if (!isHost || players.length < 3) return
-
-    const playerNames = players.map((p) => p.name)
-    const code = (roomCode || 'BARBADE').toUpperCase()
-
-    // Assign roles fairly using Cryptographic Anti-Streak Engine
-    const gamePlayersWithRoles = selectFairImposters(
-      playerNames,
-      numImposters,
-      recentImposterHistory
-    )
-
-    const startPayload = {
-      type: 'GAME_START',
-      roomCode: code,
-      gameName,
-      secretWord,
-      category: selectedCategories[0] || 'General',
-      players: gamePlayersWithRoles,
-      hostName,
+    if (!room?.hasWord) {
+      onChangeCategories?.()
+      return
     }
-
-    publishRoomEvent(code, startPayload)
-    publishRoomState(code, {
-      status: 'IN_PROGRESS',
-      gameData: startPayload,
-    })
-
-    onStartGame(gamePlayersWithRoles, secretWord, startPayload)
+    onStartGame?.()
   }
 
-  const canStart = players.length >= 3
+  const canStart = players.length >= 3 && !starting
 
   return (
     <div className="flex flex-col min-h-dvh px-5 py-8 relative">
@@ -295,7 +167,7 @@ export default function LobbyScreen({
             <div className="space-y-2">
               {Array.from({ length: totalPlayers }).map((_, index) => {
                 const player = players[index]
-                const isPlayerHost = index === 0
+                const isPlayerHost = !!player?.isHost
                 const isMe = player && player.name.trim().toLowerCase() === effectiveMyName.trim().toLowerCase()
 
                 return (
@@ -353,9 +225,15 @@ export default function LobbyScreen({
                     {/* Status Badge */}
                     <div>
                       {player ? (
-                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-semibold">
-                          Ready ✓
-                        </span>
+                        player.connected ? (
+                          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-semibold">
+                            Ready ✓
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold">
+                            Reconnecting…
+                          </span>
+                        )
                       ) : (
                         <span className="text-[11px] text-text-muted/60 font-mono">
                           Slot #{index + 1}
@@ -386,6 +264,14 @@ export default function LobbyScreen({
             )}
           </div>
 
+          {startError && (
+            <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl p-3 text-center">⚠️ {startError}</p>
+          )}
+          {isHost && room?.hasWord && onChangeCategories && (
+            <button onClick={onChangeCategories} className="w-full text-xs text-purple-300 hover:text-white underline">
+              Change categories / word
+            </button>
+          )}
           {/* Action button: Host has Start Game, Player has waiting status */}
           {isHost ? (
             <button
@@ -397,8 +283,12 @@ export default function LobbyScreen({
                   : 'bg-bg-card text-text-muted border border-border cursor-not-allowed'
               }`}
             >
-              {canStart
-                ? `🎮 Start Round (${players.length}/${totalPlayers} Players) →`
+              {starting
+                ? 'Starting…'
+                : canStart
+                ? room?.hasWord
+                  ? `🎮 Start Round (${players.length}/${totalPlayers} Players) →`
+                  : '📚 Pick categories for this round →'
                 : `Waiting for at least 3 players (${players.length}/${totalPlayers})`}
             </button>
           ) : (
@@ -420,7 +310,7 @@ export default function LobbyScreen({
             <h3 className="text-lg font-bold text-white">Exit Lobby?</h3>
             <p className="text-xs text-text-secondary leading-relaxed">
               {isHost
-                ? 'Exiting will close the lobby for connected players.'
+                ? 'Another player will take over as host.'
                 : 'Are you sure you want to leave this lobby?'}
             </p>
             <div className="flex gap-2 pt-2">
